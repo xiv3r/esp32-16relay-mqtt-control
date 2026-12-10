@@ -1,8 +1,8 @@
 /*
- * ============================================================================
- * ESP32 16-Channel Relay Controller
- * ============================================================================
- */
+* ========================================================
+* ESP32 16-Channel Relay Controller
+* ========================================================
+*/
 
 #include <Arduino.h>
 #include <WiFi.h>
@@ -688,12 +688,9 @@ h2{font-size:16px;margin:22px 0 12px;color:#cbd5e1;font-weight:600}
 .btn.warn{background:#f59e0b}
 .btn.danger{background:#ef4444}
 .btn.block{width:100%;padding:11px}
-.btn.sm{padding:5px 8px;font-size:11px}
 details.relay-adv{margin-top:4px;border-top:1px solid #1e293b;padding-top:8px}
 details.relay-adv summary{cursor:pointer;font-size:12px;color:#94a3b8;padding:4px 0;outline:none;list-style:none}
 details.relay-adv summary::-webkit-details-marker{display:none}
-details.relay-adv summary:before{content:'\25B8  ';display:inline-block;transition:transform .12s}
-details.relay-adv[open] summary:before{transform:rotate(90deg)}
 .relay-edit{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:6px;font-size:12px}
 .relay-edit label{display:block;color:#94a3b8}
 .relay-edit select{width:100%;padding:6px;border-radius:6px;border:1px solid #334155;background:#0b1524;color:#f1f5f9;font-size:12px;margin-top:3px}
@@ -742,12 +739,12 @@ details.relay-adv[open] summary:before{transform:rotate(90deg)}
 <aside class="sb">
 <div class="brand"><span>ESP32</span><small>16CH</small></div>
 <nav id="nav">
-<a data-p="dashboard" class="active"><span class="ic">📊</span><span class="lb">Dashboard</span></a>
-<a data-p="relays"><span class="ic">🔌</span><span class="lb">Relay Control</span></a>
-<a data-p="wifi-sta"><span class="ic">📶</span><span class="lb">WiFi Station</span></a>
-<a data-p="wifi-ap"><span class="ic">📡</span><span class="lb">WiFi AP</span></a>
-<a data-p="mqtt"><span class="ic">☁️</span><span class="lb">MQTT</span></a>
-<a data-p="system"><span class="ic">⚙️</span><span class="lb">System</span></a>
+<a data-p="dashboard" class="active"><span class="ic">D</span><span class="lb">Dashboard</span></a>
+<a data-p="relays"><span class="ic">R</span><span class="lb">Relay Control</span></a>
+<a data-p="wifi-sta"><span class="ic">S</span><span class="lb">WiFi Station</span></a>
+<a data-p="wifi-ap"><span class="ic">A</span><span class="lb">WiFi AP</span></a>
+<a data-p="mqtt"><span class="ic">M</span><span class="lb">MQTT</span></a>
+<a data-p="system"><span class="ic">G</span><span class="lb">System</span></a>
 </nav>
 </aside>
 <main class="main">
@@ -770,7 +767,7 @@ details.relay-adv[open] summary:before{transform:rotate(90deg)}
 
 <section class="pg" id="pg-relays">
 <h1>Relay Control</h1>
-<div class="hint" style="margin-bottom:12px">Double-tap relay name to rename · tap Advanced to change pin.</div>
+<div class="hint" style="margin-bottom:12px">Double-tap relay name to rename. Tap Advanced to change pin.</div>
 <div class="row-btns" style="margin-bottom:16px">
 <button class="btn success" id="all-on">All ON</button>
 <button class="btn danger" id="all-off">All OFF</button>
@@ -788,9 +785,9 @@ details.relay-adv[open] summary:before{transform:rotate(90deg)}
 <label>Hostname<input type="text" id="sta-host" maxlength="32" autocomplete="off"></label>
 <div class="row-btns">
 <button class="btn" id="sta-scan">Scan Networks</button>
-<button class="btn primary" id="sta-save">Save & Connect</button>
+<button class="btn primary" id="sta-save">Save and Connect</button>
 </div>
-<div class="scan-res" id="sta-scan-res"><div class="scan-empty">Tap "Scan Networks" to begin</div></div>
+<div class="scan-res" id="sta-scan-res"><div class="scan-empty">Tap Scan Networks to begin</div></div>
 <div class="help" id="sta-info">-</div>
 </div>
 </section>
@@ -802,7 +799,7 @@ details.relay-adv[open] summary:before{transform:rotate(90deg)}
 <label>AP SSID<input type="text" id="ap-ssid" maxlength="32" autocomplete="off"></label>
 <label>AP Password (8-63 chars)<input type="password" id="ap-pass" maxlength="64" autocomplete="new-password"></label>
 <button class="btn primary block" id="ap-save">Save AP Settings</button>
-<div class="help">AP IP: <code>192.168.4.1</code>  1�7 captive portal auto-redirects. When AP is disabled, a fallback AP starts automatically after 30s of STA failure for recovery.</div>
+<div class="help">AP IP: <code>192.168.4.1</code> - captive portal auto-redirects. When AP is disabled, a fallback AP starts automatically after 30s of STA failure for recovery.</div>
 </div>
 </section>
 
@@ -898,7 +895,6 @@ function attachNameEdit(span,idx){
   if(now-lastTap<400){startEdit(span,idx);lastTap=0;return;}
   lastTap=now;
  });
- span.addEventListener('touchstart',function(){},{passive:true});
 }
 function startEdit(span,idx){
  var current=span.textContent;
@@ -972,7 +968,7 @@ function buildRelayCard(i,showAdvanced){
  return h;
 }
 
-function wireRelayCard(root,showAdvanced){
+function wireRelayCard(root){
  root.querySelectorAll('.relay-name').forEach(function(sp){
   attachNameEdit(sp,parseInt(sp.dataset.i));
  });
@@ -1001,7 +997,7 @@ function loadDashboard(){
   var w=s.wifi||{};
   var wEl=document.getElementById('d-wifi');
   if(w.sta_connected){wEl.textContent=w.sta_ip;wEl.className='val ok';}
-  else if(w.ap_running){wEl.textContent=(w.ap_fallback?'AP fallback · ':'AP · ')+(w.ap_ssid||'');wEl.className='val warn';}
+  else if(w.ap_running){wEl.textContent=(w.ap_fallback?'AP fallback ':'AP ')+(w.ap_ssid||'');wEl.className='val warn';}
   else{wEl.textContent='Down';wEl.className='val err';}
   var m=s.mqtt||{};
   var mEl=document.getElementById('d-mqtt');
@@ -1016,7 +1012,7 @@ function loadDashboard(){
   var html='';
   for(var i=0;i<16;i++)html+=buildRelayCard(i,false);
   g.innerHTML=html;
-  wireRelayCard(g,false);
+  wireRelayCard(g);
  });
 }
 setInterval(function(){
@@ -1034,7 +1030,7 @@ function loadRelays(){
   var html='';
   for(var i=0;i<16;i++)html+=buildRelayCard(i,true);
   g.innerHTML=html;
-  wireRelayCard(g,true);
+  wireRelayCard(g);
  });
 }
 
@@ -1078,7 +1074,7 @@ function loadSta(){
   api.get('/api/status').then(function(s){
    var w=s.wifi||{};
    var info=document.getElementById('sta-info');
-   if(w.sta_connected){info.innerHTML='Connected to <b>'+esc(w.sta_ssid||'')+'</b> · IP <b>'+esc(w.sta_ip||'')+'</b> · RSSI '+(w.rssi||0)+' dBm';}
+   if(w.sta_connected){info.innerHTML='Connected to <b>'+esc(w.sta_ssid||'')+'</b> IP <b>'+esc(w.sta_ip||'')+'</b> RSSI '+(w.rssi||0)+' dBm';}
    else{info.textContent='Not connected';}
   });
  });
@@ -1089,12 +1085,12 @@ document.getElementById('sta-save').addEventListener('click',function(){
   sta_pass:document.getElementById('sta-pass').value,
   hostname:document.getElementById('sta-host').value
  }).then(function(r){
-  if(r.ok)toast('Saved · reconnecting','ok');else toast(r.error||'Failed','err');
+  if(r.ok)toast('Saved reconnecting','ok');else toast(r.error||'Failed','err');
  });
 });
 document.getElementById('sta-scan').addEventListener('click',function(){
  var res=document.getElementById('sta-scan-res');
- res.innerHTML='<div class="scan-empty">Scanning 1�7</div>';
+ res.innerHTML='<div class="scan-empty">Scanning...</div>';
  api.post('/api/wifi/scan',{}).then(function(r){
   if(!r.ok){res.innerHTML='<div class="scan-empty">Scan failed</div>';return;}
   var poll=setInterval(function(){
@@ -1180,10 +1176,10 @@ function loadSystem(){
  });
 }
 document.getElementById('sys-reboot').addEventListener('click',function(){
- if(confirm('Reboot now?'))api.post('/api/reboot',{}).then(function(){toast('Rebooting 1�7','ok');});
+ if(confirm('Reboot now?'))api.post('/api/reboot',{}).then(function(){toast('Rebooting...','ok');});
 });
 document.getElementById('sys-factory').addEventListener('click',function(){
- if(confirm('Factory reset? All settings will be erased.'))api.post('/api/factory-reset',{}).then(function(){toast('Resetting 1�7','ok');});
+ if(confirm('Factory reset? All settings will be erased.'))api.post('/api/factory-reset',{}).then(function(){toast('Resetting...','ok');});
 });
 
 showPage('dashboard');
