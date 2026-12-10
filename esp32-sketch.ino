@@ -1,1698 +1,2171 @@
-/*
-* ========================================================
-* ESP32 16-Channel Relay Controller
-* ========================================================
-*/
+// ======================================================
+//  ESP32 16CH RELAY w/ MQTT CONTROL
+// ======================================================
 
 #include <Arduino.h>
 #include <WiFi.h>
 #include <WebServer.h>
 #include <DNSServer.h>
 #include <Preferences.h>
-#include <AsyncMqttClient.h>
-#include <ArduinoJson.h>
-#include <esp_system.h>
-#include <esp_timer.h>
-#include <esp_wifi.h>
-#include <nvs_flash.h>
-#include <stdint.h>
+#include <ESPmDNS.h>
+#include <stdarg.h>
 #include <string.h>
+#include <stdlib.h>
 #include <stdio.h>
-#include <stddef.h>
 
-#if ARDUINOJSON_VERSION_MAJOR >= 7
-#error "ArduinoJson v6.x is required"
-#endif
-
-// ======================================================
-// Section: Compile-Time Constants
-// ======================================================
-static const char*    FW_VERSION               = "1.1.0";
-static const uint8_t  NUM_RELAYS               = 16;
-static const int8_t   BOOT_BUTTON_PIN          = 0;
-static const uint64_t FACTORY_RESET_HOLD_MS    = 5000ULL;
-static const char*    NVS_NAMESPACE            = "esp32rly";
-static const char*    NVS_KEY_A                = "cfgA";
-static const char*    NVS_KEY_B                = "cfgB";
-static const char*    NVS_KEY_NAMES            = "names";
-static const uint32_t CONFIG_MAGIC             = 0xE55A16A5u;
-static const uint32_t NAMES_MAGIC              = 0x4E414D45u;
-static const uint16_t CONFIG_VERSION           = 1;
-static const uint16_t DNS_PORT                 = 53;
-static const uint16_t HTTP_PORT                = 80;
-static const uint64_t MQTT_RECONNECT_INTERVAL_MS = 5000ULL;
-static const uint64_t MQTT_CONNECT_TIMEOUT_MS    = 30000ULL;
-static const uint64_t WIFI_RECONNECT_INTERVAL_MS = 15000ULL;
-static const uint64_t CONFIG_MIN_WRITE_GAP_MS    = 10000ULL;
-static const uint64_t NAMES_MIN_WRITE_GAP_MS     = 2000ULL;
-static const uint64_t SCAN_TIMEOUT_MS            = 20000ULL;
-static const uint64_t FALLBACK_AP_START_MS       = 30000ULL;
-static const uint64_t FALLBACK_AP_STOP_MS        = 60000ULL;
-static const uint8_t  RELAY_NAME_MAX             = 16;
-static const char*    DEFAULT_AP_SSID            = "ESP32_16CH_RELAY";
-static const char*    DEFAULT_AP_PASS            = "12345678";
-static const char*    DEFAULT_HOSTNAME           = "esp32-16ch";
-static const char*    DEFAULT_MQTT_TOPIC         = "esp32_16ch";
-static const uint16_t DEFAULT_MQTT_PORT          = 1883;
-
-static const uint8_t ALLOWED_PINS[]         = {23,32,33,25,26,27,14,13,1,3,19,18,5,4,2,15};
-static const uint8_t ALLOWED_PINS_COUNT     = 16;
-static const uint8_t DEFAULT_RELAY_PINS[16] = {23,32,33,25,26,27,14,13,1,3,19,18,5,4,2,15};
+#define FW_NAME            "ESP32_16CH_RELAY"
+#define FW_VERSION         "1.0.0"
+#define RELAY_COUNT        16
+#define RELAY_NAME_LEN     24
+#define NVS_NAMESPACE      "r16cfg"
+#define NVS_KEY_A          "cfgA"
+#define NVS_KEY_B          "cfgB"
+#define CFG_MAGIC          0x524C3136UL
+#define CFG_VERSION        4
+#define AP_DEFAULT_SSID    "ESP32_16CH_RELAY"
+#define AP_DEFAULT_PASS    "12345678"
+#define AP_DEFAULT_IP      192,168,4,1
+#define BOOT_BUTTON_PIN    0
+#define BOOT_HOLD_MS       5000ULL
 
 // ======================================================
-// Section: Persistent Configuration Struct
+// SECTION: GPIO Pin Universe For Relay Channels
 // ======================================================
-struct DeviceConfig {
+
+static const uint8_t kDefaultPins[RELAY_COUNT] = {
+  23, 32, 33, 25, 26, 27, 14, 13, 1, 3, 19, 18, 5, 4, 2, 15
+};
+static const uint8_t kAllowedPins[] = {
+  23, 32, 33, 25, 26, 27, 14, 13, 1, 3, 19, 18, 5, 4, 2, 15
+};
+static const uint8_t kAllowedPinCount = (uint8_t)(sizeof(kAllowedPins) / sizeof(kAllowedPins[0]));
+
+// ======================================================
+// SECTION: Persistent Configuration Record
+// ======================================================
+
+#pragma pack(push, 1)
+struct ConfigData {
   uint32_t magic;
-  uint32_t seq;
   uint16_t version;
-  uint16_t mqtt_port;
-  uint8_t  ap_enabled;
-  uint8_t  mqtt_enabled;
-  char     sta_ssid[33];
-  char     sta_pass[65];
-  char     hostname[33];
-  char     ap_ssid[33];
-  char     ap_pass[65];
-  char     mqtt_host[65];
-  char     mqtt_user[33];
-  char     mqtt_pass[65];
-  char     mqtt_client_id[33];
-  char     mqtt_base_topic[65];
-  uint8_t  relay_pins[16];
-  uint8_t  relay_inverted[16];
-  uint8_t  relay_default[16];
+  uint16_t length;
+  uint32_t seq;
   uint32_t crc;
+  char     hostname[32];
+  uint8_t  staEnabled;
+  char     staSsid[33];
+  char     staPass[65];
+  uint8_t  apEnabled;
+  char     apSsid[33];
+  char     apPass[65];
+  uint8_t  apChannel;
+  uint8_t  apHidden;
+  uint8_t  mqttEnabled;
+  char     mqttHost[64];
+  uint16_t mqttPort;
+  char     mqttUser[33];
+  char     mqttPass[65];
+  char     mqttClientId[40];
+  char     mqttBase[40];
+  uint8_t  mqttRetain;
+  uint16_t mqttKeepAlive;
+  uint8_t  restoreState;
+  uint8_t  pins[RELAY_COUNT];
+  char     names[RELAY_COUNT][RELAY_NAME_LEN];
+  uint8_t  states[RELAY_COUNT];
+  uint8_t  reserved[8];
 };
-
-struct RelayNamesBlob {
-  uint32_t magic;
-  uint32_t crc;
-  char     names[NUM_RELAYS][RELAY_NAME_MAX + 1];
-};
+#pragma pack(pop)
 
 // ======================================================
-// Section: Global State
+// SECTION: Global Runtime Objects
 // ======================================================
-static DeviceConfig      g_cfg;
-static bool              g_configDirty       = false;
-static uint64_t          g_lastConfigWrite   = 0;
-static uint32_t          g_configSeq         = 0;
 
-static char              g_relayNames[NUM_RELAYS][RELAY_NAME_MAX + 1];
-static bool              g_namesDirty        = false;
-static uint64_t          g_lastNamesWrite    = 0;
+static ConfigData   g_cfg;
+static Preferences  g_prefs;
+static WebServer    g_server(80);
+static DNSServer    g_dns;
+static WiFiClient   g_mqtt;
 
-static uint8_t           g_relayLevel[NUM_RELAYS];
+static bool     g_relayOn[RELAY_COUNT];
+static uint64_t g_relayChanges[RELAY_COUNT];
+static uint64_t g_relayLastMs[RELAY_COUNT];
+static uint64_t g_eventCounter = 0;
 
-static AsyncMqttClient   g_mqtt;
-static WebServer         g_server(HTTP_PORT);
-static DNSServer         g_dns;
+static char     g_json[4096];
+static int      g_jsonLen = 0;
+static char     g_scanJson[3072];
+static uint8_t  g_scanState = 0;
 
-static bool              g_dnsStarted        = false;
-static bool              g_apRunning         = false;
-static bool              g_apFallbackActive  = false;
-static bool              g_staConnected      = false;
-static bool              g_staConfigured     = false;
-static bool              g_mqttConnected     = false;
-static bool              g_mqttConnecting    = false;
-static uint64_t          g_mqttConnectingSince = 0;
-static uint64_t          g_lastMqttAttempt   = 0;
-static uint64_t          g_lastWifiAttempt   = 0;
-static uint64_t          g_staConnectedSince = 0;
+static bool     g_cfgDirty = false;
+static uint64_t g_cfgDirtyAt = 0;
+static uint64_t g_cfgLastSave = 0;
+static uint32_t g_cfgSeq = 0;
 
-static bool              g_bootHeld          = false;
-static uint64_t          g_bootHoldStart     = 0;
-static bool              g_factoryResetArmed = false;
+static bool     g_stateDirty = false;
+static uint64_t g_stateDirtyAt = 0;
 
-static bool              g_scanRunning       = false;
-static uint64_t          g_scanStart         = 0;
+static bool     g_netReconfig = false;
+static uint64_t g_netReconfigAt = 0;
 
-static uint64_t          g_bootTime          = 0;
+static bool     g_rebootPending = false;
+static bool     g_factoryPending = false;
+static uint64_t g_rebootAt = 0;
 
-static char              g_topicBuf[128];
+static uint64_t g_bootPressAt = 0;
+static bool     g_bootHeld = false;
+static bool     g_bootTriggered = false;
 
 // ======================================================
-// Section: Forward Declarations
+// SECTION: 64 Bit Monotonic Clock
 // ======================================================
-static uint64_t nowMs();
-static uint32_t crc32_calc(const uint8_t* data, size_t len);
-static void      setDefaults(DeviceConfig& c);
-static bool      validateConfig(const DeviceConfig& c);
-static void      loadConfig();
-static void      saveConfigNow(bool force);
-static void      markConfigDirty();
-static void      loadRelayNames();
-static bool      saveRelayNamesNow();
-static void      markNamesDirty();
-static void      initRelays();
-static void      applyRelayConfig(const DeviceConfig& oldCfg, const DeviceConfig& newCfg);
-static void      setRelayLevel(uint8_t idx, uint8_t level);
-static void      setRelayLogical(uint8_t idx, bool on);
-static bool      isRelayLogicalOn(uint8_t idx);
-static void      publishRelayState(uint8_t idx);
-static void      publishAllRelayStates();
-static bool      startAP();
-static void      stopAP();
-static void      startWiFi();
-static void      wifiTick();
-static void      updateAPState();
-static void      onWiFiEvent(WiFiEvent_t event);
-static void      mqttConfigure();
-static void      mqttTick();
-static void      onMqttConnect(bool sessionPresent);
-static void      onMqttDisconnect(AsyncMqttClientDisconnectReason reason);
-static void      onMqttMessage(char* topic, char* payload,
-                               AsyncMqttClientMessageProperties props,
-                               size_t len, size_t index, size_t total);
-static void      setupWebServer();
-static void      handleRoot();
-static void      handleStatus();
-static void      handleGetConfig();
-static void      handlePostConfig();
-static void      handleRelaySet();
-static void      handleRelayName();
-static void      handleWifiScanStart();
-static void      handleWifiScanPoll();
-static void      handleFactoryReset();
-static void      handleReboot();
-static void      handleNotFound();
-template <size_t N>
-static void      sendJson(StaticJsonDocument<N>& doc);
-static void      sendError(int code, const char* msg);
-static void      factoryResetNow();
 
-// ======================================================
-// Section: Time & Checksum Helpers
-// ======================================================
-static uint64_t nowMs() {
-  return (uint64_t)(esp_timer_get_time() / 1000LL);
+static uint64_t millis64() {
+  static uint32_t lastLow = 0;
+  static uint64_t highPart = 0;
+  uint32_t low = (uint32_t)millis();
+  if (low < lastLow) {
+    highPart += 0x100000000ULL;
+  }
+  lastLow = low;
+  return highPart + (uint64_t)low;
 }
 
-static uint32_t crc32_calc(const uint8_t* data, size_t len) {
-  uint32_t crc = 0xFFFFFFFFu;
+// ======================================================
+// SECTION: Safe String Helpers
+// ======================================================
+
+static void copyStr(char* dst, const char* src, size_t cap) {
+  if (cap == 0) return;
+  size_t i = 0;
+  if (src != NULL) {
+    while (i + 1 < cap && src[i] != 0) {
+      dst[i] = src[i];
+      i++;
+    }
+  }
+  dst[i] = 0;
+}
+
+static bool equalsIgnoreCase(const char* a, const char* b) {
+  if (a == NULL || b == NULL) return false;
+  while (*a && *b) {
+    char ca = *a;
+    char cb = *b;
+    if (ca >= 'a' && ca <= 'z') ca = (char)(ca - 32);
+    if (cb >= 'a' && cb <= 'z') cb = (char)(cb - 32);
+    if (ca != cb) return false;
+    a++;
+    b++;
+  }
+  return (*a == 0 && *b == 0);
+}
+
+static void jsonEscape(const char* src, char* dst, size_t cap) {
+  if (cap == 0) return;
+  size_t o = 0;
+  for (size_t i = 0; src != NULL && src[i] != 0; i++) {
+    char c = src[i];
+    if (c == '"' || c == '\\') {
+      if (o + 3 >= cap) break;
+      dst[o++] = '\\';
+      dst[o++] = c;
+    } else if ((uint8_t)c < 0x20) {
+      if (o + 7 >= cap) break;
+      int n = snprintf(dst + o, cap - o, "\\u%04x", (unsigned)(uint8_t)c);
+      if (n > 0) o += (size_t)n;
+    } else {
+      if (o + 2 >= cap) break;
+      dst[o++] = c;
+    }
+  }
+  dst[o] = 0;
+}
+
+// ======================================================
+// SECTION: CRC32 For Configuration Integrity
+// ======================================================
+
+static uint32_t crc32Update(uint32_t crc, const uint8_t* data, size_t len) {
+  crc = ~crc;
   for (size_t i = 0; i < len; i++) {
     crc ^= data[i];
-    for (uint8_t b = 0; b < 8; b++) {
-      crc = (crc >> 1) ^ (0xEDB88320u & (~((crc & 1u) - 1u)));
+    for (int k = 0; k < 8; k++) {
+      crc = (crc >> 1) ^ (0xEDB88320UL & (uint32_t)(-(int32_t)(crc & 1)));
     }
   }
   return ~crc;
 }
 
+static uint32_t configCrc(ConfigData* c) {
+  uint32_t keep = c->crc;
+  c->crc = 0;
+  uint32_t v = crc32Update(0, (const uint8_t*)c, sizeof(ConfigData));
+  c->crc = keep;
+  return v;
+}
+
 // ======================================================
-// Section: Configuration Defaults & Validation
+// SECTION: Configuration Defaults And Sanitizing
 // ======================================================
-static void setDefaults(DeviceConfig& c) {
-  memset(&c, 0, sizeof(DeviceConfig));
-  c.magic   = CONFIG_MAGIC;
-  c.version = CONFIG_VERSION;
-  c.seq     = 0;
-  strncpy(c.hostname, DEFAULT_HOSTNAME, sizeof(c.hostname) - 1);
-  strncpy(c.ap_ssid,  DEFAULT_AP_SSID, sizeof(c.ap_ssid)  - 1);
-  strncpy(c.ap_pass,  DEFAULT_AP_PASS, sizeof(c.ap_pass)  - 1);
-  c.ap_enabled = 1;
-  strncpy(c.mqtt_base_topic, DEFAULT_MQTT_TOPIC, sizeof(c.mqtt_base_topic) - 1);
-  c.mqtt_port    = DEFAULT_MQTT_PORT;
-  c.mqtt_enabled = 0;
-  uint32_t rnd = esp_random();
-  snprintf(c.mqtt_client_id, sizeof(c.mqtt_client_id),
-           "esp32-16ch-%06X", (unsigned)(rnd & 0xFFFFFFu));
-  for (uint8_t i = 0; i < NUM_RELAYS; i++) {
-    c.relay_pins[i]     = DEFAULT_RELAY_PINS[i];
-    c.relay_inverted[i] = 0;
-    c.relay_default[i]  = 0;
+
+static void setDefaults() {
+  memset(&g_cfg, 0, sizeof(ConfigData));
+  g_cfg.magic = CFG_MAGIC;
+  g_cfg.version = CFG_VERSION;
+  g_cfg.length = (uint16_t)sizeof(ConfigData);
+
+  copyStr(g_cfg.hostname, "esp32-relay", sizeof(g_cfg.hostname));
+
+  g_cfg.staEnabled = 0;
+  g_cfg.staSsid[0] = 0;
+  g_cfg.staPass[0] = 0;
+
+  g_cfg.apEnabled = 1;
+  copyStr(g_cfg.apSsid, AP_DEFAULT_SSID, sizeof(g_cfg.apSsid));
+  copyStr(g_cfg.apPass, AP_DEFAULT_PASS, sizeof(g_cfg.apPass));
+  g_cfg.apChannel = 6;
+  g_cfg.apHidden = 0;
+
+  g_cfg.mqttEnabled = 0;
+  g_cfg.mqttHost[0] = 0;
+  g_cfg.mqttPort = 1883;
+  g_cfg.mqttUser[0] = 0;
+  g_cfg.mqttPass[0] = 0;
+  copyStr(g_cfg.mqttBase, "esp32relay", sizeof(g_cfg.mqttBase));
+  g_cfg.mqttRetain = 1;
+  g_cfg.mqttKeepAlive = 60;
+
+  uint8_t mac[6] = {0, 0, 0, 0, 0, 0};
+  WiFi.macAddress(mac);
+  snprintf(g_cfg.mqttClientId, sizeof(g_cfg.mqttClientId),
+           "esp32relay-%02X%02X%02X", mac[3], mac[4], mac[5]);
+
+  g_cfg.restoreState = 0;
+
+  for (uint8_t i = 0; i < RELAY_COUNT; i++) {
+    g_cfg.pins[i] = kDefaultPins[i];
+    snprintf(g_cfg.names[i], RELAY_NAME_LEN, "Relay %u", (unsigned)(i + 1));
+    g_cfg.states[i] = 0;
   }
-  c.crc = crc32_calc((const uint8_t*)&c, sizeof(DeviceConfig) - sizeof(uint32_t));
 }
 
-static bool validateConfig(const DeviceConfig& c) {
-  if (c.magic   != CONFIG_MAGIC)   return false;
-  if (c.version != CONFIG_VERSION) return false;
-  uint32_t want = crc32_calc((const uint8_t*)&c, sizeof(DeviceConfig) - sizeof(uint32_t));
-  return want == c.crc;
+static bool pinAllowed(uint8_t pin) {
+  for (uint8_t i = 0; i < kAllowedPinCount; i++) {
+    if (kAllowedPins[i] == pin) return true;
+  }
+  return false;
+}
+
+static void sanitizeConfig() {
+  g_cfg.magic = CFG_MAGIC;
+  g_cfg.version = CFG_VERSION;
+  g_cfg.length = (uint16_t)sizeof(ConfigData);
+
+  if (g_cfg.hostname[0] == 0) {
+    copyStr(g_cfg.hostname, "esp32-relay", sizeof(g_cfg.hostname));
+  }
+  for (size_t i = 0; g_cfg.hostname[i] != 0; i++) {
+    char c = g_cfg.hostname[i];
+    bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+              (c >= '0' && c <= '9') || c == '-';
+    if (!ok) g_cfg.hostname[i] = '-';
+  }
+
+  if (g_cfg.apSsid[0] == 0) {
+    copyStr(g_cfg.apSsid, AP_DEFAULT_SSID, sizeof(g_cfg.apSsid));
+  }
+  size_t apl = strlen(g_cfg.apPass);
+  if (apl > 0 && apl < 8) {
+    copyStr(g_cfg.apPass, AP_DEFAULT_PASS, sizeof(g_cfg.apPass));
+  }
+  if (g_cfg.apChannel < 1 || g_cfg.apChannel > 13) g_cfg.apChannel = 6;
+
+  if (g_cfg.mqttPort == 0) g_cfg.mqttPort = 1883;
+  if (g_cfg.mqttKeepAlive < 10) g_cfg.mqttKeepAlive = 10;
+  if (g_cfg.mqttKeepAlive > 3600) g_cfg.mqttKeepAlive = 3600;
+
+  if (g_cfg.mqttBase[0] == 0) {
+    copyStr(g_cfg.mqttBase, "esp32relay", sizeof(g_cfg.mqttBase));
+  }
+  size_t bl = strlen(g_cfg.mqttBase);
+  while (bl > 0 && g_cfg.mqttBase[bl - 1] == '/') {
+    g_cfg.mqttBase[bl - 1] = 0;
+    bl--;
+  }
+  if (bl == 0) copyStr(g_cfg.mqttBase, "esp32relay", sizeof(g_cfg.mqttBase));
+
+  if (g_cfg.mqttClientId[0] == 0) {
+    uint8_t mac[6] = {0, 0, 0, 0, 0, 0};
+    WiFi.macAddress(mac);
+    snprintf(g_cfg.mqttClientId, sizeof(g_cfg.mqttClientId),
+             "esp32relay-%02X%02X%02X", mac[3], mac[4], mac[5]);
+  }
+
+  bool used[kAllowedPinCount];
+  memset(used, 0, sizeof(used));
+
+  for (uint8_t i = 0; i < RELAY_COUNT; i++) {
+    uint8_t pin = g_cfg.pins[i];
+    bool valid = pinAllowed(pin);
+    if (valid) {
+      for (uint8_t k = 0; k < kAllowedPinCount; k++) {
+        if (kAllowedPins[k] == pin) {
+          if (used[k]) valid = false;
+          else used[k] = true;
+          break;
+        }
+      }
+    }
+    if (!valid) {
+      g_cfg.pins[i] = kDefaultPins[i];
+    }
+    g_cfg.names[i][RELAY_NAME_LEN - 1] = 0;
+    if (g_cfg.names[i][0] == 0) {
+      snprintf(g_cfg.names[i], RELAY_NAME_LEN, "Relay %u", (unsigned)(i + 1));
+    }
+  }
 }
 
 // ======================================================
-// Section: Configuration Load
+// SECTION: NVS Persistence With Dual Slot Wear Leveling
 // ======================================================
-static bool loadBank(const char* key, DeviceConfig& out) {
-  Preferences p;
-  if (!p.begin(NVS_NAMESPACE, true)) return false;
-  size_t len = p.getBytesLength(key);
+
+static bool readSlot(const char* key, ConfigData* out) {
+  if (!g_prefs.begin(NVS_NAMESPACE, true)) return false;
+  size_t avail = g_prefs.getBytesLength(key);
   bool ok = false;
-  if (len == sizeof(DeviceConfig)) {
-    size_t rd = p.getBytes(key, &out, sizeof(DeviceConfig));
-    if (rd == sizeof(DeviceConfig) && validateConfig(out)) ok = true;
+  if (avail == sizeof(ConfigData)) {
+    size_t got = g_prefs.getBytes(key, out, sizeof(ConfigData));
+    if (got == sizeof(ConfigData) &&
+        out->magic == CFG_MAGIC &&
+        out->version == CFG_VERSION &&
+        out->length == (uint16_t)sizeof(ConfigData) &&
+        out->crc == configCrc(out)) {
+      ok = true;
+    }
   }
-  p.end();
+  g_prefs.end();
   return ok;
 }
 
+static bool saveConfigNow() {
+  g_cfg.magic = CFG_MAGIC;
+  g_cfg.version = CFG_VERSION;
+  g_cfg.length = (uint16_t)sizeof(ConfigData);
+  g_cfgSeq++;
+  if (g_cfgSeq == 0) g_cfgSeq = 1;
+  g_cfg.seq = g_cfgSeq;
+  g_cfg.crc = configCrc(&g_cfg);
+
+  if (!g_prefs.begin(NVS_NAMESPACE, false)) return false;
+  const char* key = (g_cfg.seq & 1U) ? NVS_KEY_A : NVS_KEY_B;
+  size_t written = g_prefs.putBytes(key, &g_cfg, sizeof(ConfigData));
+  g_prefs.end();
+
+  g_cfgDirty = false;
+  g_stateDirty = false;
+  g_cfgLastSave = millis64();
+  return written == sizeof(ConfigData);
+}
+
 static void loadConfig() {
-  DeviceConfig a, b;
-  bool oka = loadBank(NVS_KEY_A, a);
-  bool okb = loadBank(NVS_KEY_B, b);
+  ConfigData a;
+  ConfigData b;
+  bool oka = readSlot(NVS_KEY_A, &a);
+  bool okb = readSlot(NVS_KEY_B, &b);
+
   if (oka && okb) {
-    g_cfg = ((int32_t)(a.seq - b.seq) > 0) ? a : b;
+    g_cfg = (a.seq > b.seq) ? a : b;
   } else if (oka) {
     g_cfg = a;
   } else if (okb) {
     g_cfg = b;
   } else {
-    setDefaults(g_cfg);
-    g_configSeq   = 1;
-    g_configDirty = true;
+    setDefaults();
+    g_cfgSeq = 0;
+    saveConfigNow();
     return;
   }
-  g_configSeq = g_cfg.seq;
-
-  if (!g_cfg.ap_enabled && strlen(g_cfg.sta_ssid) == 0) {
-    g_cfg.ap_enabled = 1;
-    if (strlen(g_cfg.ap_ssid) == 0) {
-      strncpy(g_cfg.ap_ssid, DEFAULT_AP_SSID, sizeof(g_cfg.ap_ssid) - 1);
-    }
-    if (strlen(g_cfg.ap_pass) == 0) {
-      strncpy(g_cfg.ap_pass, DEFAULT_AP_PASS, sizeof(g_cfg.ap_pass) - 1);
-    }
-    g_configDirty = true;
-  }
+  g_cfgSeq = g_cfg.seq;
+  sanitizeConfig();
 }
 
 static void markConfigDirty() {
-  g_configDirty = true;
+  g_cfgDirty = true;
+  g_cfgDirtyAt = millis64();
+}
+
+static void markStateDirty() {
+  if (g_cfg.restoreState == 0) return;
+  g_stateDirty = true;
+  g_stateDirtyAt = millis64();
 }
 
 // ======================================================
-// Section: Configuration Save
+// SECTION: Relay Hardware Control
 // ======================================================
-static void saveConfigNow(bool force) {
-  if (!g_configDirty) return;
-  uint64_t t = nowMs();
-  if (!force && g_lastConfigWrite != 0 &&
-      (t - g_lastConfigWrite) < CONFIG_MIN_WRITE_GAP_MS) return;
-  g_configSeq++;
-  g_cfg.seq = g_configSeq;
-  g_cfg.crc = crc32_calc((const uint8_t*)&g_cfg, sizeof(DeviceConfig) - sizeof(uint32_t));
-  const char* key = (g_configSeq & 1u) ? NVS_KEY_A : NVS_KEY_B;
-  Preferences p;
-  if (p.begin(NVS_NAMESPACE, false)) {
-    size_t wr = p.putBytes(key, &g_cfg, sizeof(DeviceConfig));
-    p.end();
-    if (wr == sizeof(DeviceConfig)) {
-      g_lastConfigWrite = t;
-      g_configDirty     = false;
-    }
+
+static void relayApplyPin(uint8_t ch) {
+  uint8_t pin = g_cfg.pins[ch];
+  pinMode(pin, OUTPUT);
+  digitalWrite(pin, g_relayOn[ch] ? HIGH : LOW);
+}
+
+static void relayInitAll() {
+  for (uint8_t i = 0; i < RELAY_COUNT; i++) {
+    g_relayOn[i] = (g_cfg.restoreState != 0) ? (g_cfg.states[i] != 0) : false;
+    g_relayChanges[i] = 0;
+    g_relayLastMs[i] = millis64();
+    relayApplyPin(i);
+  }
+}
+
+static void mqttPublishState(uint8_t ch);
+static void mqttPublishName(uint8_t ch);
+
+static void relaySet(uint8_t ch, bool on) {
+  if (ch >= RELAY_COUNT) return;
+  if (g_relayOn[ch] == on) {
+    mqttPublishState(ch);
+    return;
+  }
+  g_relayOn[ch] = on;
+  digitalWrite(g_cfg.pins[ch], on ? HIGH : LOW);
+  g_relayChanges[ch]++;
+  g_relayLastMs[ch] = millis64();
+  g_eventCounter++;
+  g_cfg.states[ch] = on ? 1 : 0;
+  mqttPublishState(ch);
+  markStateDirty();
+}
+
+static void relaySetAll(bool on) {
+  for (uint8_t i = 0; i < RELAY_COUNT; i++) {
+    relaySet(i, on);
   }
 }
 
 // ======================================================
-// Section: Relay Names Persistence
+// SECTION: MQTT Client State Machine
 // ======================================================
-static void loadRelayNames() {
-  memset(g_relayNames, 0, sizeof(g_relayNames));
-  Preferences p;
-  if (!p.begin(NVS_NAMESPACE, true)) return;
-  size_t len = p.getBytesLength(NVS_KEY_NAMES);
-  if (len == sizeof(RelayNamesBlob)) {
-    RelayNamesBlob rn;
-    if (p.getBytes(NVS_KEY_NAMES, &rn, sizeof(rn)) == sizeof(rn)) {
-      if (rn.magic == NAMES_MAGIC) {
-        uint32_t want = crc32_calc((const uint8_t*)&rn, sizeof(rn) - sizeof(uint32_t));
-        if (want == rn.crc) {
-          memcpy(g_relayNames, rn.names, sizeof(g_relayNames));
+
+enum {
+  MQTT_ST_DISABLED = 0,
+  MQTT_ST_IDLE,
+  MQTT_ST_CONNACK,
+  MQTT_ST_SUBACK,
+  MQTT_ST_READY
+};
+
+enum {
+  MQTT_RX_TYPE = 0,
+  MQTT_RX_LEN,
+  MQTT_RX_BODY,
+  MQTT_RX_SKIP
+};
+
+static uint8_t  g_mqttState = MQTT_ST_DISABLED;
+static uint64_t g_mqttNextAttempt = 0;
+static uint64_t g_mqttDeadline = 0;
+static uint64_t g_mqttLastTx = 0;
+static uint64_t g_mqttLastRx = 0;
+static uint32_t g_mqttBackoff = 2000;
+static uint16_t g_mqttPacketId = 1;
+
+static uint8_t  g_rxType = 0;
+static uint32_t g_rxRemaining = 0;
+static uint32_t g_rxMultiplier = 1;
+static uint32_t g_rxIndex = 0;
+static uint8_t  g_rxState = MQTT_RX_TYPE;
+static uint8_t  g_rxBuf[600];
+static uint8_t  g_txBuf[800];
+
+static uint8_t mqttEncodeRemaining(uint8_t* out, uint32_t len) {
+  uint8_t i = 0;
+  do {
+    uint8_t b = (uint8_t)(len & 0x7F);
+    len >>= 7;
+    if (len > 0) b |= 0x80;
+    out[i++] = b;
+  } while (len > 0 && i < 4);
+  return i;
+}
+
+static bool mqttWritePacket(uint8_t header, const uint8_t* body, uint32_t len) {
+  if (!g_mqtt.connected()) return false;
+  uint8_t fh[6];
+  fh[0] = header;
+  uint8_t n = (uint8_t)(1 + mqttEncodeRemaining(fh + 1, len));
+  if (g_mqtt.write(fh, n) != n) return false;
+  if (len > 0 && g_mqtt.write(body, len) != len) return false;
+  g_mqttLastTx = millis64();
+  return true;
+}
+
+static void mqttReset() {
+  g_mqtt.stop();
+  g_rxState = MQTT_RX_TYPE;
+  g_rxIndex = 0;
+  g_rxRemaining = 0;
+  g_rxMultiplier = 1;
+}
+
+static void mqttScheduleRetry(uint64_t now) {
+  g_mqttState = MQTT_ST_IDLE;
+  g_mqttNextAttempt = now + g_mqttBackoff;
+  if (g_mqttBackoff < 30000) g_mqttBackoff *= 2;
+  if (g_mqttBackoff > 30000) g_mqttBackoff = 30000;
+}
+
+static bool mqttSendConnect() {
+  uint8_t* b = g_txBuf;
+  uint32_t p = 0;
+  b[p++] = 0x00; b[p++] = 0x04;
+  memcpy(b + p, "MQTT", 4); p += 4;
+  b[p++] = 0x04;
+
+  char willTopic[96];
+  snprintf(willTopic, sizeof(willTopic), "%s/availability", g_cfg.mqttBase);
+
+  uint8_t flags = 0x02 | 0x04 | 0x20;
+  if (g_cfg.mqttUser[0]) flags |= 0x80;
+  if (g_cfg.mqttPass[0]) flags |= 0x40;
+  b[p++] = flags;
+
+  uint16_t ka = g_cfg.mqttKeepAlive;
+  b[p++] = (uint8_t)(ka >> 8);
+  b[p++] = (uint8_t)(ka & 0xFF);
+
+  const char* cid = g_cfg.mqttClientId[0] ? g_cfg.mqttClientId : "esp32relay";
+  uint32_t l = (uint32_t)strlen(cid);
+  b[p++] = (uint8_t)(l >> 8); b[p++] = (uint8_t)(l & 0xFF);
+  memcpy(b + p, cid, l); p += l;
+
+  l = (uint32_t)strlen(willTopic);
+  b[p++] = (uint8_t)(l >> 8); b[p++] = (uint8_t)(l & 0xFF);
+  memcpy(b + p, willTopic, l); p += l;
+
+  const char* wm = "offline";
+  l = 7;
+  b[p++] = (uint8_t)(l >> 8); b[p++] = (uint8_t)(l & 0xFF);
+  memcpy(b + p, wm, l); p += l;
+
+  if (flags & 0x80) {
+    l = (uint32_t)strlen(g_cfg.mqttUser);
+    b[p++] = (uint8_t)(l >> 8); b[p++] = (uint8_t)(l & 0xFF);
+    memcpy(b + p, g_cfg.mqttUser, l); p += l;
+  }
+  if (flags & 0x40) {
+    l = (uint32_t)strlen(g_cfg.mqttPass);
+    b[p++] = (uint8_t)(l >> 8); b[p++] = (uint8_t)(l & 0xFF);
+    memcpy(b + p, g_cfg.mqttPass, l); p += l;
+  }
+  return mqttWritePacket(0x10, b, p);
+}
+
+static bool mqttSendSubscribe() {
+  uint8_t* b = g_txBuf;
+  uint32_t p = 0;
+  uint16_t pid = g_mqttPacketId++;
+  if (g_mqttPacketId == 0) g_mqttPacketId = 1;
+  b[p++] = (uint8_t)(pid >> 8);
+  b[p++] = (uint8_t)(pid & 0xFF);
+
+  char f1[96];
+  char f2[96];
+  snprintf(f1, sizeof(f1), "%s/relay/+/set", g_cfg.mqttBase);
+  snprintf(f2, sizeof(f2), "%s/cmd", g_cfg.mqttBase);
+
+  const char* filters[2];
+  filters[0] = f1;
+  filters[1] = f2;
+
+  for (uint8_t i = 0; i < 2; i++) {
+    uint32_t l = (uint32_t)strlen(filters[i]);
+    b[p++] = (uint8_t)(l >> 8);
+    b[p++] = (uint8_t)(l & 0xFF);
+    memcpy(b + p, filters[i], l);
+    p += l;
+    b[p++] = 0x00;
+  }
+  return mqttWritePacket(0x82, b, p);
+}
+
+static bool mqttPublish(const char* topic, const char* payload, bool retain) {
+  if (g_mqttState != MQTT_ST_READY || !g_mqtt.connected()) return false;
+  uint32_t tl = (uint32_t)strlen(topic);
+  uint32_t pl = (uint32_t)strlen(payload);
+  if (2 + tl + pl > sizeof(g_txBuf)) return false;
+  uint8_t* b = g_txBuf;
+  uint32_t p = 0;
+  b[p++] = (uint8_t)(tl >> 8);
+  b[p++] = (uint8_t)(tl & 0xFF);
+  memcpy(b + p, topic, tl); p += tl;
+  memcpy(b + p, payload, pl); p += pl;
+  return mqttWritePacket((uint8_t)(0x30 | (retain ? 0x01 : 0x00)), b, p);
+}
+
+static void mqttPublishState(uint8_t ch) {
+  if (ch >= RELAY_COUNT) return;
+  char t[96];
+  snprintf(t, sizeof(t), "%s/relay/%u/state", g_cfg.mqttBase, (unsigned)ch);
+  mqttPublish(t, g_relayOn[ch] ? "ON" : "OFF", g_cfg.mqttRetain != 0);
+}
+
+static void mqttPublishName(uint8_t ch) {
+  if (ch >= RELAY_COUNT) return;
+  char t[96];
+  snprintf(t, sizeof(t), "%s/relay/%u/name", g_cfg.mqttBase, (unsigned)ch);
+  mqttPublish(t, g_cfg.names[ch], g_cfg.mqttRetain != 0);
+}
+
+static void mqttPublishAvailability(const char* v) {
+  char t[96];
+  snprintf(t, sizeof(t), "%s/availability", g_cfg.mqttBase);
+  mqttPublish(t, v, true);
+}
+
+static void mqttOnReady() {
+  g_mqttBackoff = 2000;
+  mqttPublishAvailability("online");
+  for (uint8_t i = 0; i < RELAY_COUNT; i++) {
+    mqttPublishState(i);
+    mqttPublishName(i);
+  }
+}
+
+static void mqttApplyAction(uint8_t ch, const char* act) {
+  if (equalsIgnoreCase(act, "ON") || equalsIgnoreCase(act, "1") ||
+      equalsIgnoreCase(act, "TRUE") || equalsIgnoreCase(act, "OPEN")) {
+    if (ch == 0xFF) relaySetAll(true); else relaySet(ch, true);
+  } else if (equalsIgnoreCase(act, "OFF") || equalsIgnoreCase(act, "0") ||
+             equalsIgnoreCase(act, "FALSE") || equalsIgnoreCase(act, "CLOSE")) {
+    if (ch == 0xFF) relaySetAll(false); else relaySet(ch, false);
+  } else if (equalsIgnoreCase(act, "TOGGLE")) {
+    if (ch == 0xFF) {
+      for (uint8_t i = 0; i < RELAY_COUNT; i++) relaySet(i, !g_relayOn[i]);
+    } else {
+      relaySet(ch, !g_relayOn[ch]);
+    }
+  } else if (equalsIgnoreCase(act, "STATUS")) {
+    if (ch == 0xFF) {
+      for (uint8_t i = 0; i < RELAY_COUNT; i++) mqttPublishState(i);
+    } else {
+      mqttPublishState(ch);
+    }
+  }
+}
+
+static void mqttHandleRelayTopic(const char* topic, const char* payload) {
+  char prefix[64];
+  snprintf(prefix, sizeof(prefix), "%s/relay/", g_cfg.mqttBase);
+  size_t plen = strlen(prefix);
+  if (strncmp(topic, prefix, plen) != 0) return;
+
+  const char* rest = topic + plen;
+  char chbuf[16];
+  uint8_t n = 0;
+  while (*rest != 0 && *rest != '/' && n < 15) {
+    chbuf[n++] = *rest++;
+  }
+  chbuf[n] = 0;
+  if (strcmp(rest, "/set") != 0) return;
+
+  uint8_t ch = 0xFF;
+  if (!equalsIgnoreCase(chbuf, "all")) {
+    int v = atoi(chbuf);
+    if (v < 0 || v >= RELAY_COUNT) return;
+    ch = (uint8_t)v;
+  }
+  mqttApplyAction(ch, payload);
+}
+
+static void mqttHandleCmdTopic(const char* payload) {
+  const char* colon = strchr(payload, ':');
+  if (colon == NULL) return;
+  size_t n = (size_t)(colon - payload);
+  if (n == 0 || n > 7) return;
+  char chbuf[8];
+  memcpy(chbuf, payload, n);
+  chbuf[n] = 0;
+  uint8_t ch = 0xFF;
+  if (!equalsIgnoreCase(chbuf, "all")) {
+    int v = atoi(chbuf);
+    if (v < 0 || v >= RELAY_COUNT) return;
+    ch = (uint8_t)v;
+  }
+  mqttApplyAction(ch, colon + 1);
+}
+
+static void mqttHandlePublish() {
+  if (g_rxIndex < 2) return;
+  uint32_t tl = ((uint32_t)g_rxBuf[0] << 8) | (uint32_t)g_rxBuf[1];
+  if (2 + tl > g_rxIndex) return;
+  char topic[128];
+  uint32_t c = tl;
+  if (c > sizeof(topic) - 1) c = sizeof(topic) - 1;
+  memcpy(topic, g_rxBuf + 2, c);
+  topic[c] = 0;
+
+  uint32_t plen = g_rxIndex - 2 - tl;
+  char payload[80];
+  uint32_t pc = plen;
+  if (pc > sizeof(payload) - 1) pc = sizeof(payload) - 1;
+  memcpy(payload, g_rxBuf + 2 + tl, pc);
+  payload[pc] = 0;
+
+  char cmdTopic[64];
+  snprintf(cmdTopic, sizeof(cmdTopic), "%s/cmd", g_cfg.mqttBase);
+  if (strcmp(topic, cmdTopic) == 0) {
+    mqttHandleCmdTopic(payload);
+    return;
+  }
+  mqttHandleRelayTopic(topic, payload);
+}
+
+static void mqttHandlePacket(uint64_t now) {
+  uint8_t type = (uint8_t)(g_rxType & 0xF0);
+  if (type == 0x20) {
+    if (g_rxIndex >= 2 && g_rxBuf[1] == 0x00) {
+      if (mqttSendSubscribe()) {
+        g_mqttState = MQTT_ST_SUBACK;
+        g_mqttDeadline = now + 8000;
+      } else {
+        mqttReset();
+        mqttScheduleRetry(now);
+      }
+    } else {
+      mqttReset();
+      mqttScheduleRetry(now);
+    }
+  } else if (type == 0x90) {
+    if (g_mqttState == MQTT_ST_SUBACK) {
+      g_mqttState = MQTT_ST_READY;
+      mqttOnReady();
+    }
+  } else if (type == 0x30) {
+    mqttHandlePublish();
+  } else if (type == 0xD0) {
+    g_mqttLastRx = now;
+  }
+}
+
+static void mqttPumpRx(uint64_t now) {
+  uint16_t guard = 0;
+  while (g_mqtt.connected() && g_mqtt.available() > 0 && guard < 1200) {
+    int v = g_mqtt.read();
+    if (v < 0) break;
+    guard++;
+    uint8_t b = (uint8_t)v;
+    if (g_rxState == MQTT_RX_TYPE) {
+      g_rxType = b;
+      g_rxRemaining = 0;
+      g_rxMultiplier = 1;
+      g_rxIndex = 0;
+      g_rxState = MQTT_RX_LEN;
+    } else if (g_rxState == MQTT_RX_LEN) {
+      g_rxRemaining += (uint32_t)(b & 0x7F) * g_rxMultiplier;
+      if (g_rxMultiplier < 2097152UL) g_rxMultiplier *= 128UL;
+      if ((b & 0x80) == 0) {
+        if (g_rxRemaining == 0) {
+          mqttHandlePacket(now);
+          g_rxState = MQTT_RX_TYPE;
+        } else if (g_rxRemaining > sizeof(g_rxBuf)) {
+          g_rxIndex = 0;
+          g_rxState = MQTT_RX_SKIP;
+        } else {
+          g_rxIndex = 0;
+          g_rxState = MQTT_RX_BODY;
         }
       }
-    }
-  }
-  p.end();
-}
-
-static bool saveRelayNamesNow() {
-  RelayNamesBlob rn;
-  rn.magic = NAMES_MAGIC;
-  memcpy(rn.names, g_relayNames, sizeof(rn.names));
-  rn.crc = crc32_calc((const uint8_t*)&rn, sizeof(rn) - sizeof(uint32_t));
-  Preferences p;
-  if (!p.begin(NVS_NAMESPACE, false)) return false;
-  size_t wr = p.putBytes(NVS_KEY_NAMES, &rn, sizeof(rn));
-  p.end();
-  if (wr == sizeof(rn)) {
-    g_lastNamesWrite = nowMs();
-    return true;
-  }
-  return false;
-}
-
-static void markNamesDirty() {
-  g_namesDirty = true;
-}
-
-// ======================================================
-// Section: Relay Control
-// ======================================================
-static bool isRelayLogicalOn(uint8_t idx) {
-  if (idx >= NUM_RELAYS) return false;
-  if (g_cfg.relay_inverted[idx]) return g_relayLevel[idx] == LOW;
-  return g_relayLevel[idx] == HIGH;
-}
-
-static void setRelayLevel(uint8_t idx, uint8_t level) {
-  if (idx >= NUM_RELAYS) return;
-  uint8_t pin = g_cfg.relay_pins[idx];
-  if (pin == 0xFF) return;
-  digitalWrite(pin, level);
-  g_relayLevel[idx] = level;
-  publishRelayState(idx);
-}
-
-static void setRelayLogical(uint8_t idx, bool on) {
-  if (idx >= NUM_RELAYS) return;
-  uint8_t level = g_cfg.relay_inverted[idx] ? (on ? LOW : HIGH)
-                                            : (on ? HIGH : LOW);
-  setRelayLevel(idx, level);
-}
-
-static void initRelays() {
-  for (uint8_t i = 0; i < NUM_RELAYS; i++) {
-    uint8_t pin = g_cfg.relay_pins[i];
-    if (pin == 0xFF) continue;
-    uint8_t def   = g_cfg.relay_default[i] ? 1 : 0;
-    uint8_t level = g_cfg.relay_inverted[i] ? (def ? LOW : HIGH)
-                                            : (def ? HIGH : LOW);
-    digitalWrite(pin, level);
-    pinMode(pin, OUTPUT);
-    g_relayLevel[i] = level;
-  }
-}
-
-static void applyRelayConfig(const DeviceConfig& oldCfg, const DeviceConfig& newCfg) {
-  for (uint8_t i = 0; i < NUM_RELAYS; i++) {
-    uint8_t oldPin = oldCfg.relay_pins[i];
-    uint8_t newPin = newCfg.relay_pins[i];
-    if (oldPin != newPin && oldPin != 0xFF) {
-      digitalWrite(oldPin, LOW);
-      pinMode(oldPin, INPUT);
-    }
-  }
-  for (uint8_t i = 0; i < NUM_RELAYS; i++) {
-    uint8_t newPin = newCfg.relay_pins[i];
-    if (newPin == 0xFF) continue;
-    uint8_t newLevel;
-    if (oldCfg.relay_pins[i] == 0xFF) {
-      uint8_t def = newCfg.relay_default[i] ? 1 : 0;
-      newLevel = newCfg.relay_inverted[i] ? (def ? LOW : HIGH)
-                                          : (def ? HIGH : LOW);
+    } else if (g_rxState == MQTT_RX_BODY) {
+      g_rxBuf[g_rxIndex++] = b;
+      if (g_rxIndex >= g_rxRemaining) {
+        mqttHandlePacket(now);
+        g_rxState = MQTT_RX_TYPE;
+      }
     } else {
-      bool wasOn = (oldCfg.relay_inverted[i]) ? (g_relayLevel[i] == LOW)
-                                              : (g_relayLevel[i] == HIGH);
-      newLevel = newCfg.relay_inverted[i] ? (wasOn ? LOW : HIGH)
-                                          : (wasOn ? HIGH : LOW);
+      g_rxIndex++;
+      if (g_rxIndex >= g_rxRemaining) g_rxState = MQTT_RX_TYPE;
     }
-    if (oldCfg.relay_pins[i] != newPin) {
-      digitalWrite(newPin, newLevel);
-      pinMode(newPin, OUTPUT);
-    } else if (g_relayLevel[i] != newLevel) {
-      digitalWrite(newPin, newLevel);
-    }
-    g_relayLevel[i] = newLevel;
+  }
+  if (guard > 0) {
+    g_mqttLastRx = now;
   }
 }
 
-static void publishRelayState(uint8_t idx) {
-  if (!g_mqttConnected) return;
-  if (idx >= NUM_RELAYS) return;
-  snprintf(g_topicBuf, sizeof(g_topicBuf), "%s/relay/%u/state",
-           g_cfg.mqtt_base_topic, (unsigned)(idx + 1));
-  const char* payload = isRelayLogicalOn(idx) ? "ON" : "OFF";
-  g_mqtt.publish(g_topicBuf, 0, true, payload);
-}
-
-static void publishAllRelayStates() {
-  for (uint8_t i = 0; i < NUM_RELAYS; i++) publishRelayState(i);
-}
-
-// ======================================================
-// Section: WiFi Manager
-// ======================================================
-static void onWiFiEvent(WiFiEvent_t event) {
-  switch (event) {
-    case ARDUINO_EVENT_WIFI_STA_GOT_IP:
-      g_staConnected = true;
-      break;
-    case ARDUINO_EVENT_WIFI_STA_DISCONNECTED:
-      g_staConnected = false;
-      break;
-    default:
-      break;
-  }
-}
-
-static bool startAP() {
-  if (g_apRunning) return true;
-  const char* ssid = strlen(g_cfg.ap_ssid) ? g_cfg.ap_ssid : DEFAULT_AP_SSID;
-  const char* pass = strlen(g_cfg.ap_pass) ? g_cfg.ap_pass : DEFAULT_AP_PASS;
-  if (!WiFi.softAP(ssid, pass)) return false;
-  if (!g_dnsStarted) {
-    g_dns.setErrorReplyCode(DNSReplyCode::NoError);
-    if (g_dns.start(DNS_PORT, "*", WiFi.softAPIP())) g_dnsStarted = true;
-  }
-  g_apRunning = true;
+static bool parseIpLiteral(const char* s, IPAddress* out) {
+  int a = 0, b = 0, c = 0, d = 0;
+  if (sscanf(s, "%d.%d.%d.%d", &a, &b, &c, &d) != 4) return false;
+  if (a < 0 || a > 255 || b < 0 || b > 255 || c < 0 || c > 255 || d < 0 || d > 255) return false;
+  *out = IPAddress((uint8_t)a, (uint8_t)b, (uint8_t)c, (uint8_t)d);
   return true;
 }
 
-static void stopAP() {
-  if (!g_apRunning) return;
-  if (g_dnsStarted) { g_dns.stop(); g_dnsStarted = false; }
-  WiFi.softAPdisconnect(true);
-  g_apRunning        = false;
-  g_apFallbackActive = false;
+static void mqttTryConnect(uint64_t now) {
+  IPAddress ip;
+  if (!parseIpLiteral(g_cfg.mqttHost, &ip)) {
+    if (!WiFi.hostByName(g_cfg.mqttHost, ip)) {
+      mqttScheduleRetry(now);
+      return;
+    }
+  }
+  if (!g_mqtt.connect(ip, g_cfg.mqttPort, 1200)) {
+    mqttScheduleRetry(now);
+    return;
+  }
+  g_mqtt.setNoDelay(true);
+  g_mqttLastTx = now;
+  g_mqttLastRx = now;
+  if (!mqttSendConnect()) {
+    mqttReset();
+    mqttScheduleRetry(now);
+    return;
+  }
+  g_mqttState = MQTT_ST_CONNACK;
+  g_mqttDeadline = now + 8000;
 }
 
-static void startWiFi() {
+static void mqttLoop(uint64_t now) {
+  if (g_cfg.mqttEnabled == 0 || g_cfg.mqttHost[0] == 0) {
+    if (g_mqttState != MQTT_ST_DISABLED) {
+      mqttReset();
+      g_mqttState = MQTT_ST_DISABLED;
+    }
+    return;
+  }
+  if (WiFi.status() != WL_CONNECTED) {
+    if (g_mqttState != MQTT_ST_IDLE || g_mqtt.connected()) {
+      mqttReset();
+      g_mqttState = MQTT_ST_IDLE;
+      g_mqttNextAttempt = now + 5000;
+    }
+    return;
+  }
+
+  switch (g_mqttState) {
+    case MQTT_ST_DISABLED:
+      g_mqttState = MQTT_ST_IDLE;
+      g_mqttNextAttempt = now;
+      break;
+
+    case MQTT_ST_IDLE:
+      if (now >= g_mqttNextAttempt) mqttTryConnect(now);
+      break;
+
+    case MQTT_ST_CONNACK:
+    case MQTT_ST_SUBACK:
+    case MQTT_ST_READY:
+      if (!g_mqtt.connected()) {
+        mqttReset();
+        mqttScheduleRetry(now);
+        break;
+      }
+      mqttPumpRx(now);
+      if (g_mqttState == MQTT_ST_READY) {
+        uint64_t ka = (uint64_t)g_cfg.mqttKeepAlive * 1000ULL;
+        if (ka < 15000ULL) ka = 15000ULL;
+        if ((now - g_mqttLastTx) >= (ka / 2)) {
+          mqttWritePacket(0xC0, NULL, 0);
+        }
+        if ((now - g_mqttLastRx) >= (ka * 3ULL)) {
+          mqttReset();
+          mqttScheduleRetry(now);
+        }
+      } else if (now > g_mqttDeadline) {
+        mqttReset();
+        mqttScheduleRetry(now);
+      }
+      break;
+
+    default:
+      g_mqttState = MQTT_ST_IDLE;
+      break;
+  }
+}
+
+// ======================================================
+// SECTION: Network Management And Captive Portal
+// ======================================================
+
+static void refreshMdns() {
+  MDNS.end();
+  if (g_cfg.hostname[0] != 0) {
+    if (MDNS.begin(g_cfg.hostname)) {
+      MDNS.addService("http", "tcp", 80);
+    }
+  }
+}
+
+static void applyNetworkConfig() {
   WiFi.persistent(false);
   WiFi.setAutoReconnect(false);
-  WiFi.onEvent(onWiFiEvent);
-  WiFi.mode(WIFI_AP_STA);
-  g_staConfigured = strlen(g_cfg.sta_ssid) > 0;
-  if (strlen(g_cfg.hostname)) WiFi.setHostname(g_cfg.hostname);
-  if (g_cfg.ap_enabled) startAP();
-  if (g_staConfigured) {
-    WiFi.begin(g_cfg.sta_ssid, g_cfg.sta_pass);
-    g_lastWifiAttempt = nowMs();
-  }
-}
 
-static void wifiTick() {
-  bool actuallyConnected = (WiFi.status() == WL_CONNECTED);
-  if (g_staConnected != actuallyConnected) {
-    g_staConnected = actuallyConnected;
-    if (!g_staConnected) g_staConnectedSince = 0;
-  }
-  if (!g_staConfigured) return;
-  if (g_staConnected)   return;
-  uint64_t t = nowMs();
-  if (g_lastWifiAttempt != 0 &&
-      (t - g_lastWifiAttempt) < WIFI_RECONNECT_INTERVAL_MS) return;
-  g_lastWifiAttempt = t;
-  WiFi.disconnect(false, false);
-  WiFi.begin(g_cfg.sta_ssid, g_cfg.sta_pass);
-}
-
-static void updateAPState() {
-  if (g_cfg.ap_enabled) {
-    if (!g_apRunning) startAP();
-    g_apFallbackActive = false;
-    return;
-  }
-  if (!g_staConfigured) return;
-  uint64_t t = nowMs();
-  if (g_staConnected) {
-    if (g_staConnectedSince == 0) g_staConnectedSince = t;
-    if (g_apFallbackActive && g_apRunning &&
-        (t - g_staConnectedSince) >= FALLBACK_AP_STOP_MS) {
-      stopAP();
-    }
+  if (g_cfg.apEnabled != 0 && g_cfg.staEnabled != 0) {
+    WiFi.mode(WIFI_AP_STA);
+  } else if (g_cfg.apEnabled != 0) {
+    WiFi.mode(WIFI_AP);
+  } else if (g_cfg.staEnabled != 0) {
+    WiFi.mode(WIFI_STA);
   } else {
-    g_staConnectedSince = 0;
-    if (!g_apFallbackActive && !g_apRunning &&
-        (t - g_bootTime) >= FALLBACK_AP_START_MS) {
-      if (startAP()) g_apFallbackActive = true;
-    }
+    WiFi.mode(WIFI_OFF);
   }
-}
 
-// ======================================================
-// Section: MQTT Manager
-// ======================================================
-static void mqttConfigure() {
-  g_mqtt.onConnect(onMqttConnect);
-  g_mqtt.onDisconnect(onMqttDisconnect);
-  g_mqtt.onMessage(onMqttMessage);
-}
-
-static void mqttTick() {
-  if (!g_cfg.mqtt_enabled) return;
-  if (!g_staConnected)     return;
-  if (g_mqttConnected)     return;
-  if (strlen(g_cfg.mqtt_host) == 0) return;
-  uint64_t t = nowMs();
-  if (g_mqttConnecting && (t - g_mqttConnectingSince) > MQTT_CONNECT_TIMEOUT_MS) {
-    g_mqtt.disconnect(true);
-    g_mqttConnecting = false;
+  if (g_cfg.apEnabled != 0) {
+    WiFi.softAPConfig(IPAddress(AP_DEFAULT_IP), IPAddress(AP_DEFAULT_IP), IPAddress(255, 255, 255, 0));
+    const char* apPass = (strlen(g_cfg.apPass) >= 8) ? g_cfg.apPass : NULL;
+    WiFi.softAP(g_cfg.apSsid, apPass, g_cfg.apChannel, g_cfg.apHidden != 0, 4);
+    g_dns.stop();
+    g_dns.start(53, "*", WiFi.softAPIP());
+  } else {
+    g_dns.stop();
+    WiFi.softAPdisconnect(true);
   }
-  if (g_mqttConnecting) return;
-  if (g_lastMqttAttempt != 0 &&
-      (t - g_lastMqttAttempt) < MQTT_RECONNECT_INTERVAL_MS) return;
-  g_lastMqttAttempt     = t;
-  g_mqttConnecting      = true;
-  g_mqttConnectingSince = t;
-  g_mqtt.setClientId(g_cfg.mqtt_client_id);
-  g_mqtt.setServer(g_cfg.mqtt_host, g_cfg.mqtt_port);
-  if (strlen(g_cfg.mqtt_user)) g_mqtt.setCredentials(g_cfg.mqtt_user, g_cfg.mqtt_pass);
-  else                         g_mqtt.setCredentials("", "");
-  snprintf(g_topicBuf, sizeof(g_topicBuf), "%s/availability", g_cfg.mqtt_base_topic);
-  g_mqtt.setWill(g_topicBuf, 0, true, "offline", 7);
-  g_mqtt.connect();
-}
 
-static void onMqttConnect(bool sessionPresent) {
-  (void)sessionPresent;
-  g_mqttConnected  = true;
-  g_mqttConnecting = false;
-  snprintf(g_topicBuf, sizeof(g_topicBuf), "%s/relay/+/set", g_cfg.mqtt_base_topic);
-  g_mqtt.subscribe(g_topicBuf, 0);
-  snprintf(g_topicBuf, sizeof(g_topicBuf), "%s/relay/all/set", g_cfg.mqtt_base_topic);
-  g_mqtt.subscribe(g_topicBuf, 0);
-  snprintf(g_topicBuf, sizeof(g_topicBuf), "%s/availability", g_cfg.mqtt_base_topic);
-  g_mqtt.publish(g_topicBuf, 0, true, "online", 6);
-  publishAllRelayStates();
-}
-
-static void onMqttDisconnect(AsyncMqttClientDisconnectReason reason) {
-  (void)reason;
-  g_mqttConnected  = false;
-  g_mqttConnecting = false;
-}
-
-static bool payloadEqIC(const char* p, size_t len, const char* s) {
-  size_t sl = strlen(s);
-  if (sl != len) return false;
-  for (size_t i = 0; i < len; i++) {
-    char a = p[i];
-    char b = s[i];
-    if (a >= 'a' && a <= 'z') a -= 32;
-    if (b >= 'a' && b <= 'z') b -= 32;
-    if (a != b) return false;
+  if (g_cfg.staEnabled != 0 && g_cfg.staSsid[0] != 0) {
+    WiFi.setHostname(g_cfg.hostname);
+    WiFi.begin(g_cfg.staSsid, g_cfg.staPass);
+  } else {
+    WiFi.disconnect(false, false);
   }
-  return true;
-}
-static bool payloadIsOn(const char* p, size_t l) {
-  return payloadEqIC(p, l, "ON")  || payloadEqIC(p, l, "1") ||
-         payloadEqIC(p, l, "TRUE")|| payloadEqIC(p, l, "HIGH");
-}
-static bool payloadIsOff(const char* p, size_t l) {
-  return payloadEqIC(p, l, "OFF") || payloadEqIC(p, l, "0") ||
-         payloadEqIC(p, l, "FALSE")|| payloadEqIC(p, l, "LOW");
-}
-static bool payloadIsToggle(const char* p, size_t l) {
-  return payloadEqIC(p, l, "TOGGLE") || payloadEqIC(p, l, "T");
+
+  WiFi.setSleep(false);
+  refreshMdns();
 }
 
-static void onMqttMessage(char* topic, char* payload,
-                          AsyncMqttClientMessageProperties props,
-                          size_t len, size_t index, size_t total) {
-  (void)props; (void)index; (void)total;
-  if (!topic || !payload) return;
-  size_t baseLen = strlen(g_cfg.mqtt_base_topic);
-  if (strncmp(topic, g_cfg.mqtt_base_topic, baseLen) != 0) return;
-  if (topic[baseLen] != '/') return;
-  const char* rest = topic + baseLen + 1;
-  if (strncmp(rest, "relay/", 6) != 0) return;
-  rest += 6;
-  if (strcmp(rest, "all/set") == 0) {
-    for (uint8_t i = 0; i < NUM_RELAYS; i++) {
-      if      (payloadIsOn(payload, len))     setRelayLogical(i, true);
-      else if (payloadIsOff(payload, len))    setRelayLogical(i, false);
-      else if (payloadIsToggle(payload, len)) setRelayLogical(i, !isRelayLogicalOn(i));
-    }
+static void wifiLoop(uint64_t now) {
+  static uint64_t nextAttempt = 0;
+  static bool wasConnected = false;
+
+  bool connected = (WiFi.status() == WL_CONNECTED);
+  if (connected && !wasConnected) {
+    refreshMdns();
+    g_mqttBackoff = 2000;
+    g_mqttNextAttempt = now;
+  }
+  wasConnected = connected;
+
+  if (g_cfg.staEnabled == 0 || g_cfg.staSsid[0] == 0) {
+    nextAttempt = 0;
     return;
   }
-  int n = 0;
-  int d = 0;
-  while (*rest >= '0' && *rest <= '9' && d < 2) {
-    n = n * 10 + (*rest - '0');
-    rest++;
-    d++;
+  if (connected) {
+    nextAttempt = 0;
+    return;
   }
-  if (strcmp(rest, "/set") != 0) return;
-  if (n < 1 || n > NUM_RELAYS) return;
-  uint8_t idx = (uint8_t)(n - 1);
-  if      (payloadIsOn(payload, len))     setRelayLogical(idx, true);
-  else if (payloadIsOff(payload, len))    setRelayLogical(idx, false);
-  else if (payloadIsToggle(payload, len)) setRelayLogical(idx, !isRelayLogicalOn(idx));
+  if (nextAttempt != 0 && now < nextAttempt) return;
+  WiFi.begin(g_cfg.staSsid, g_cfg.staPass);
+  nextAttempt = now + 15000ULL;
 }
 
 // ======================================================
-// Section: Embedded Web UI
+// SECTION: JSON Response Helpers
 // ======================================================
-static const char INDEX_HTML[] PROGMEM = R"HTMLEOF(
-<!DOCTYPE html>
+
+static void jsonReset() {
+  g_jsonLen = 0;
+  if (sizeof(g_json) > 0) g_json[0] = 0;
+}
+
+static void jsonAdd(const char* fmt, ...) {
+  if (g_jsonLen >= (int)sizeof(g_json) - 1) return;
+  va_list ap;
+  va_start(ap, fmt);
+  int n = vsnprintf(g_json + g_jsonLen, sizeof(g_json) - (size_t)g_jsonLen, fmt, ap);
+  va_end(ap);
+  if (n > 0) {
+    g_jsonLen += n;
+    if (g_jsonLen >= (int)sizeof(g_json)) g_jsonLen = (int)sizeof(g_json) - 1;
+    g_json[g_jsonLen] = 0;
+  }
+}
+
+static void sendJsonOk() {
+  g_server.send(200, "application/json", "{\"ok\":1}");
+}
+
+static void sendJsonError(const char* msg) {
+  char buf[160];
+  char esc[120];
+  jsonEscape(msg, esc, sizeof(esc));
+  snprintf(buf, sizeof(buf), "{\"ok\":0,\"error\":\"%s\"}", esc);
+  g_server.send(200, "application/json", buf);
+}
+
+// ======================================================
+// SECTION: Embedded Web Application Markup
+// ======================================================
+
+static const char HTML_HEAD[] PROGMEM = R"RAWH1(<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<meta name="theme-color" content="#0ea5e9">
-<title>ESP32 16CH Relay</title>
+<meta name="theme-color" content="#0a101c">
+<title>ESP32 16CH Relay Controller</title>
 <style>
-*{box-sizing:border-box;margin:0;padding:0;-webkit-tap-highlight-color:transparent}
-html,body{height:100%;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;background:#0f172a;color:#e2e8f0;font-size:15px}
-.app{display:flex;height:100vh;height:100dvh;overflow:hidden}
-.sb{width:220px;background:#111c33;border-right:1px solid #1e293b;display:flex;flex-direction:column;flex-shrink:0}
-.brand{padding:18px 16px;border-bottom:1px solid #1e293b;text-align:center;color:#38bdf8;font-weight:700;letter-spacing:.5px}
-.brand span{display:block;font-size:16px}
-.brand small{display:block;font-size:11px;color:#94a3b8;letter-spacing:2px;margin-top:2px}
-nav{flex:1;overflow-y:auto;padding:8px 0}
-nav a{display:flex;align-items:center;gap:10px;padding:12px 16px;color:#cbd5e1;text-decoration:none;cursor:pointer;font-size:14px;border-left:3px solid transparent;transition:background .12s}
-nav a:hover{background:#1e293b}
-nav a.active{background:#0ea5e9;color:#fff;border-left-color:#38bdf8}
-nav a .ic{font-size:18px;width:22px;text-align:center}
-.main{flex:1;overflow-y:auto;padding:24px;position:relative}
-.pg{display:none;max-width:1100px;margin:0 auto}
-.pg.active{display:block}
-h1{font-size:22px;margin-bottom:16px;font-weight:700;color:#f1f5f9}
-h2{font-size:16px;margin:22px 0 12px;color:#cbd5e1;font-weight:600}
-.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(180px,1fr));gap:12px;margin-bottom:16px}
-.card{background:#111c33;border:1px solid #1e293b;border-radius:10px;padding:14px}
-.card .lbl{font-size:11px;color:#94a3b8;text-transform:uppercase;letter-spacing:1px;margin-bottom:6px}
-.card .val{font-size:18px;font-weight:600;color:#f1f5f9;word-break:break-word}
-.card .val.ok{color:#22c55e}
-.card .val.err{color:#ef4444}
-.card .val.warn{color:#f59e0b}
-.relay-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:12px}
-.relay-card{background:#111c33;border:1px solid #1e293b;border-radius:10px;padding:14px}
-.relay-hdr{display:flex;align-items:center;gap:10px;margin-bottom:10px}
-.relay-led{width:14px;height:14px;border-radius:50%;background:#334155;transition:all .15s;box-shadow:0 0 0 2px rgba(0,0,0,.3);flex-shrink:0}
-.relay-led.on{background:#22c55e;box-shadow:0 0 8px #22c55e}
-.relay-name{font-weight:600;font-size:14px;cursor:pointer;padding:3px 6px;border-radius:5px;user-select:none;touch-action:manipulation;transition:background .12s;flex:1;word-break:break-word}
-.relay-name:hover{background:#1e293b}
-.relay-name.editing{display:none}
-.name-input{flex:1;padding:5px 8px;border-radius:6px;border:1px solid #0ea5e9;background:#0b1524;color:#f1f5f9;font-size:14px;font-family:inherit;font-weight:600;outline:none;min-width:0}
-.relay-btns{display:grid;grid-template-columns:1fr 1fr;gap:6px;margin-bottom:8px}
-.btn{border:0;padding:9px 12px;border-radius:8px;cursor:pointer;font-size:13px;font-weight:600;color:#fff;background:#334155;transition:filter .12s}
-.btn:hover{filter:brightness(1.15)}
-.btn:active{transform:translateY(1px)}
-.btn:disabled{opacity:.5;cursor:not-allowed}
-.btn.primary{background:#0ea5e9}
-.btn.success{background:#22c55e}
-.btn.warn{background:#f59e0b}
-.btn.danger{background:#ef4444}
-.btn.block{width:100%;padding:11px}
-details.relay-adv{margin-top:4px;border-top:1px solid #1e293b;padding-top:8px}
-details.relay-adv summary{cursor:pointer;font-size:12px;color:#94a3b8;padding:4px 0;outline:none;list-style:none}
-details.relay-adv summary::-webkit-details-marker{display:none}
-.relay-edit{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:6px;font-size:12px}
-.relay-edit label{display:block;color:#94a3b8}
-.relay-edit select{width:100%;padding:6px;border-radius:6px;border:1px solid #334155;background:#0b1524;color:#f1f5f9;font-size:12px;margin-top:3px}
-.relay-edit .chk{display:flex;align-items:center;gap:6px;color:#94a3b8}
-.form-card{background:#111c33;border:1px solid #1e293b;border-radius:10px;padding:16px;max-width:560px}
-.form-card label{display:block;margin-bottom:12px;font-size:13px;color:#cbd5e1}
-.form-card label.checkbox{display:flex;align-items:center;gap:8px;cursor:pointer}
-.form-card input[type=text],.form-card input[type=password],.form-card input[type=number],.form-card select{width:100%;margin-top:6px;padding:10px;border-radius:8px;border:1px solid #334155;background:#0b1524;color:#f1f5f9;font-size:14px;font-family:inherit}
-.form-card input:focus,.form-card select:focus{outline:0;border-color:#0ea5e9}
-.form-row{display:grid;grid-template-columns:1fr 1fr;gap:12px}
-.scan-res{max-height:220px;overflow-y:auto;margin:8px 0 12px;border:1px solid #1e293b;border-radius:8px}
-.scan-item{display:flex;justify-content:space-between;align-items:center;padding:8px 10px;border-bottom:1px solid #1e293b;font-size:13px;cursor:pointer}
-.scan-item:last-child{border-bottom:0}
-.scan-item:hover{background:#1e293b}
-.scan-item .rssi{color:#94a3b8;font-size:12px}
-.scan-empty{padding:14px;text-align:center;color:#94a3b8;font-size:13px}
-.toast{position:fixed;top:16px;right:16px;background:#0ea5e9;color:#fff;padding:12px 18px;border-radius:10px;box-shadow:0 10px 30px rgba(0,0,0,.4);opacity:0;transform:translateY(-10px);transition:all .25s;pointer-events:none;z-index:9999;font-size:14px;font-weight:500;max-width:320px}
-.toast.show{opacity:1;transform:translateY(0)}
-.toast.err{background:#ef4444}
-.toast.ok{background:#22c55e}
-.help{font-size:12px;color:#94a3b8;margin-top:8px;line-height:1.5}
-.help code{background:#0b1524;padding:2px 6px;border-radius:4px;color:#38bdf8;font-size:11px}
-.row-btns{display:flex;gap:8px;flex-wrap:wrap;margin-top:8px}
-.hint{font-size:11px;color:#64748b;margin-top:4px;font-style:italic}
-@media (max-width:768px){
-  .sb{width:64px}
-  .brand span{font-size:10px}
-  .brand small{font-size:8px;letter-spacing:1px}
-  .brand{padding:12px 4px}
-  nav a{padding:12px 4px;justify-content:center;flex-direction:column;gap:2px;font-size:10px}
-  nav a .ic{font-size:20px}
-  nav a .lb{display:none}
-  .main{padding:12px}
-  h1{font-size:18px}
-  .grid{grid-template-columns:repeat(2,1fr);gap:8px}
-  .card{padding:10px}
-  .card .val{font-size:15px}
-  .form-row{grid-template-columns:1fr}
-  .relay-grid{grid-template-columns:1fr}
-  .toast{left:12px;right:12px;max-width:none}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+:root{--bg:#0a101c;--bg2:#0f1729;--card:#141f33;--card2:#1a2842;--line:#243450;--txt:#e6edf8;--muted:#8fa2c2;--acc:#3b82f6;--acc2:#1d4ed8;--ok:#22c55e;--warn:#f59e0b;--err:#ef4444;--rad:14px}
+html,body{height:100%;margin:0}
+body{background:var(--bg);color:var(--txt);font:15px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;overflow:hidden}
+#app{display:flex;height:100%;width:100%}
+#overlay{position:fixed;inset:0;background:rgba(0,0,0,.55);opacity:0;pointer-events:none;transition:opacity .2s;z-index:45}
+#overlay.show{opacity:1;pointer-events:auto}
+#sidebar{width:252px;flex:0 0 252px;background:var(--bg2);border-right:1px solid var(--line);display:flex;flex-direction:column;z-index:50}
+.brand{display:flex;align-items:center;gap:12px;padding:18px 16px;border-bottom:1px solid var(--line)}
+.brand .dot{width:12px;height:12px;border-radius:50%;background:var(--ok);box-shadow:0 0 12px var(--ok);flex:0 0 auto}
+.brand b{display:block;font-size:15px;letter-spacing:.3px}
+.brand small{color:var(--muted);font-size:11px;letter-spacing:.8px;text-transform:uppercase}
+nav{display:flex;flex-direction:column;gap:3px;padding:12px;overflow-y:auto}
+nav button{all:unset;display:block;padding:11px 13px;border-radius:10px;color:var(--muted);cursor:pointer;font-size:14.5px;font-weight:500;transition:background .15s,color .15s}
+nav button:hover{background:var(--card);color:var(--txt)}
+nav button.active{background:var(--acc);color:#fff}
+.sidefoot{margin-top:auto;padding:14px 18px;color:var(--muted);font-size:12px;border-top:1px solid var(--line)}
+main{flex:1;display:flex;flex-direction:column;min-width:0;height:100%}
+header{display:flex;align-items:center;gap:12px;padding:12px 16px;border-bottom:1px solid var(--line);background:rgba(15,23,41,.9)}
+.htitle{font-weight:700;font-size:17px;flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.iconbtn{display:none;all:unset;width:38px;height:38px;border-radius:10px;background:var(--card);color:var(--txt);text-align:center;line-height:38px;font-size:20px;cursor:pointer;flex:0 0 auto}
+.hpills{display:flex;gap:8px}
+.pill{font-size:12px;padding:6px 11px;border-radius:999px;background:var(--card);color:var(--muted);border:1px solid var(--line);white-space:nowrap}
+.pill.ok{color:#08170f;background:var(--ok);border-color:var(--ok);font-weight:700}
+.pill.bad{color:#260808;background:var(--err);border-color:var(--err);font-weight:700}
+.pill.warn{color:#261a05;background:var(--warn);border-color:var(--warn);font-weight:700}
+.scroll{flex:1;overflow-y:auto;-webkit-overflow-scrolling:touch;padding:18px}
+.view{display:none}
+.view.active{display:block}
+h3.sec{font-size:13px;text-transform:uppercase;letter-spacing:.9px;color:var(--muted);margin:22px 0 10px}
+h3.sec:first-child{margin-top:0}
+.cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(170px,1fr));gap:12px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:var(--rad);padding:14px 16px}
+.card .k{font-size:11.5px;text-transform:uppercase;letter-spacing:.8px;color:var(--muted);margin-bottom:6px}
+.card .v{font-size:17px;font-weight:700;word-break:break-all}
+.dashgrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(160px,1fr));gap:12px}
+.relaygrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(190px,1fr));gap:14px}
+.relaycard{background:var(--card);border:1px solid var(--line);border-radius:var(--rad);padding:14px;transition:border-color .15s,box-shadow .15s}
+.relaycard.active{border-color:var(--ok);box-shadow:0 0 0 1px var(--ok) inset}
+.relaycard .rname{font-weight:600;font-size:15px;word-break:break-word}
+.relaycard .rpin{color:var(--muted);font-size:12px;margin-top:2px}
+.relaycard .rhead{display:flex;align-items:center;gap:8px;margin-bottom:2px}
+.relaycard .rnum{width:24px;height:24px;border-radius:7px;background:var(--card2);color:var(--muted);font-size:12px;display:flex;align-items:center;justify-content:center;flex:0 0 auto}
+.relaycard .rstate{margin-top:10px;font-size:12px;font-weight:700;letter-spacing:.6px;color:var(--muted)}
+.relaycard .rstate.on{color:var(--ok)}
+.relaycard .rbtns{display:flex;gap:8px;margin-top:10px}
+.switch{position:relative;width:52px;height:30px;border-radius:15px;background:#2a3a58;transition:background .18s;cursor:pointer;margin-top:12px;flex:0 0 auto}
+.switch.on{background:var(--ok)}
+.switch::after{content:"";position:absolute;top:3px;left:3px;width:24px;height:24px;border-radius:50%;background:#fff;transition:left .18s}
+.switch.on::after{left:25px}
+.btn{all:unset;display:inline-flex;align-items:center;justify-content:center;gap:6px;padding:10px 16px;border-radius:10px;background:var(--card2);color:var(--txt);font-size:14px;font-weight:600;cursor:pointer;border:1px solid var(--line);transition:background .15s,opacity .15s;text-align:center}
+.btn:hover{background:#22334f}
+.btn:active{opacity:.75}
+.btn.sm{padding:7px 12px;font-size:12.5px}
+.btn.primary{background:var(--acc);border-color:var(--acc);color:#fff}
+.btn.primary:hover{background:var(--acc2)}
+.btn.ok{background:var(--ok);border-color:var(--ok);color:#06210f}
+.btn.danger{background:var(--err);border-color:var(--err);color:#fff}
+.btn.warn{background:var(--warn);border-color:var(--warn);color:#241804}
+.btn.block{width:100%}
+.btn:disabled{opacity:.45;cursor:default}
+.relaycard .rbtns .btn{flex:1}
+.form{background:var(--card);border:1px solid var(--line);border-radius:var(--rad);padding:18px;max-width:760px}
+.row{display:flex;flex-direction:column;gap:6px;margin-bottom:14px}
+.row label{font-size:12.5px;color:var(--muted);text-transform:uppercase;letter-spacing:.7px}
+.inp{width:100%;padding:11px 12px;border-radius:10px;background:var(--bg2);border:1px solid var(--line);color:var(--txt);font-size:14.5px;outline:none}
+.inp:focus{border-color:var(--acc)}
+select.inp{appearance:none}
+.grid2{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+.actions{display:flex;gap:10px;flex-wrap:wrap;margin-top:6px}
+.tablewrap{overflow-x:auto;background:var(--card);border:1px solid var(--line);border-radius:var(--rad)}
+table{width:100%;border-collapse:collapse;min-width:620px}
+th,td{padding:10px 12px;text-align:left;font-size:14px;border-bottom:1px solid var(--line);vertical-align:middle}
+th{font-size:11.5px;text-transform:uppercase;letter-spacing:.8px;color:var(--muted);background:var(--card2)}
+tr:last-child td{border-bottom:none}
+td.act{display:flex;gap:6px;flex-wrap:wrap}
+.scanlist{margin-top:14px;display:flex;flex-direction:column;gap:8px;max-height:300px;overflow-y:auto}
+.scanitem{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:10px 12px;border-radius:10px;background:var(--bg2);border:1px solid var(--line);cursor:pointer}
+.scanitem:hover{border-color:var(--acc)}
+.scanitem .si-name{font-weight:600;word-break:break-all}
+.scanitem .si-meta{color:var(--muted);font-size:12px;white-space:nowrap}
+.modal{position:fixed;inset:0;background:rgba(4,8,16,.72);display:none;align-items:center;justify-content:center;padding:20px;z-index:80}
+.modal.show{display:flex}
+.modal .box{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:20px;width:100%;max-width:420px}
+.modal .box h4{margin:0 0 14px;font-size:16px}
+.toast{position:fixed;left:50%;bottom:26px;transform:translate(-50%,26px);background:var(--card2);color:var(--txt);border:1px solid var(--line);padding:12px 20px;border-radius:12px;font-size:14px;opacity:0;pointer-events:none;transition:opacity .2s,transform .2s;z-index:90;max-width:88vw;text-align:center}
+.toast.show{opacity:1;transform:translate(-50%,0)}
+.toast.ok{border-color:var(--ok)}
+.toast.err{border-color:var(--err)}
+.badge{display:inline-block;padding:3px 9px;border-radius:999px;font-size:11.5px;font-weight:700;letter-spacing:.4px}
+.badge.on{background:rgba(34,197,94,.18);color:var(--ok)}
+.badge.off{background:rgba(239,68,68,.18);color:var(--err)}
+.hint{color:var(--muted);font-size:12.5px;margin-top:6px}
+@media (max-width:860px){
+#sidebar{position:fixed;left:0;top:0;bottom:0;transform:translateX(-100%);transition:transform .22s ease;width:272px;flex:none}
+#sidebar.open{transform:none}
+.iconbtn{display:block}
+.scroll{padding:14px}
+.cards{grid-template-columns:repeat(auto-fill,minmax(140px,1fr))}
+.grid2{grid-template-columns:1fr}
+header{padding:10px 12px}
+.hpills{display:none}
 }
 </style>
 </head>
 <body>
-<div class="app">
-<aside class="sb">
-<div class="brand"><span>ESP32</span><small>16CH</small></div>
-<nav id="nav">
-<a data-p="dashboard" class="active"><span class="ic">D</span><span class="lb">Dashboard</span></a>
-<a data-p="relays"><span class="ic">R</span><span class="lb">Relay Control</span></a>
-<a data-p="wifi-sta"><span class="ic">S</span><span class="lb">WiFi Station</span></a>
-<a data-p="wifi-ap"><span class="ic">A</span><span class="lb">WiFi AP</span></a>
-<a data-p="mqtt"><span class="ic">M</span><span class="lb">MQTT</span></a>
-<a data-p="system"><span class="ic">G</span><span class="lb">System</span></a>
+)RAWH1";
+
+static const char HTML_BODY[] PROGMEM = R"RAWH2(<div id="app">
+<div id="overlay"></div>
+<aside id="sidebar">
+<div class="brand"><span class="dot"></span><div><b>ESP32 16CH</b><small>Relay Controller</small></div></div>
+<nav>
+<button data-view="dashboard" class="active">Dashboard</button>
+<button data-view="relays">Relay Control</button>
+<button data-view="relaysettings">Relay Settings</button>
+<button data-view="wifi">WiFi Station</button>
+<button data-view="ap">WiFi Access Point</button>
+<button data-view="mqtt">MQTT Settings</button>
+<button data-view="system">System</button>
 </nav>
+<div class="sidefoot"><small id="sideNote">v1.0.0</small></div>
 </aside>
-<main class="main">
-<div id="toast" class="toast"></div>
+<main>
+<header>
+<button id="menuBtn" class="iconbtn">&#9776;</button>
+<div class="htitle" id="pageTitle">Dashboard</div>
+<div class="hpills"><span class="pill" id="pillWifi">WiFi</span><span class="pill" id="pillMqtt">MQTT</span></div>
+</header>
+<div class="scroll">
 
-<section class="pg active" id="pg-dashboard">
-<h1>Dashboard</h1>
-<div class="grid">
-<div class="card"><div class="lbl">Firmware</div><div class="val" id="d-fw">-</div></div>
-<div class="card"><div class="lbl">Uptime</div><div class="val" id="d-uptime">-</div></div>
-<div class="card"><div class="lbl">Free Heap</div><div class="val" id="d-heap">-</div></div>
-<div class="card"><div class="lbl">WiFi</div><div class="val" id="d-wifi">-</div></div>
-<div class="card"><div class="lbl">MQTT</div><div class="val" id="d-mqtt">-</div></div>
-<div class="card"><div class="lbl">Relays ON</div><div class="val" id="d-relays">-</div></div>
+<section class="view active" id="view-dashboard">
+<h3 class="sec">Device Status</h3>
+<div class="cards">
+<div class="card"><div class="k">Uptime</div><div class="v" id="dUptime">-</div></div>
+<div class="card"><div class="k">Free Heap</div><div class="v" id="dHeap">-</div></div>
+<div class="card"><div class="k">WiFi Mode</div><div class="v" id="dMode">-</div></div>
+<div class="card"><div class="k">Station IP</div><div class="v" id="dIp">-</div></div>
+<div class="card"><div class="k">Signal</div><div class="v" id="dRssi">-</div></div>
+<div class="card"><div class="k">MQTT</div><div class="v" id="dMqtt">-</div></div>
+<div class="card"><div class="k">Active Relays</div><div class="v" id="dActive">-</div></div>
+<div class="card"><div class="k">Hostname</div><div class="v" id="dHost">-</div></div>
 </div>
-<h2>Quick Relay Control</h2>
-<div class="hint">Double-tap any relay name to rename it.</div>
-<div class="relay-grid" id="d-relay-grid"></div>
+<h3 class="sec">Relay Overview</h3>
+<div class="dashgrid" id="dashGrid"></div>
 </section>
 
-<section class="pg" id="pg-relays">
-<h1>Relay Control</h1>
-<div class="hint" style="margin-bottom:12px">Double-tap relay name to rename. Tap Advanced to change pin.</div>
-<div class="row-btns" style="margin-bottom:16px">
-<button class="btn success" id="all-on">All ON</button>
-<button class="btn danger" id="all-off">All OFF</button>
-<button class="btn warn" id="all-toggle">All Toggle</button>
-<button class="btn primary" id="save-relays">Save Pin Config</button>
+<section class="view" id="view-relays">
+<h3 class="sec">Manual Control</h3>
+<div class="actions" style="margin-bottom:16px">
+<button class="btn ok" id="allOn">All ON</button>
+<button class="btn danger" id="allOff">All OFF</button>
 </div>
-<div class="relay-grid" id="relay-grid"></div>
+<div class="relaygrid" id="relayGrid"></div>
+<div class="hint">Double tap a relay name to edit it.</div>
 </section>
 
-<section class="pg" id="pg-wifi-sta">
-<h1>WiFi Station</h1>
-<div class="form-card">
-<label>SSID<input type="text" id="sta-ssid" maxlength="32" autocomplete="off"></label>
-<label>Password<input type="password" id="sta-pass" maxlength="64" autocomplete="new-password"></label>
-<label>Hostname<input type="text" id="sta-host" maxlength="32" autocomplete="off"></label>
-<div class="row-btns">
-<button class="btn" id="sta-scan">Scan Networks</button>
-<button class="btn primary" id="sta-save">Save and Connect</button>
+<section class="view" id="view-relaysettings">
+<h3 class="sec">Channel Configuration</h3>
+<div class="tablewrap">
+<table id="pinTable">
+<thead><tr><th>#</th><th>Name</th><th>GPIO</th><th>Level Test</th></tr></thead>
+<tbody></tbody>
+</table>
 </div>
-<div class="scan-res" id="sta-scan-res"><div class="scan-empty">Tap Scan Networks to begin</div></div>
-<div class="help" id="sta-info">-</div>
-</div>
-</section>
-
-<section class="pg" id="pg-wifi-ap">
-<h1>WiFi Access Point</h1>
-<div class="form-card">
-<label class="checkbox"><input type="checkbox" id="ap-enabled"> Enable Access Point</label>
-<label>AP SSID<input type="text" id="ap-ssid" maxlength="32" autocomplete="off"></label>
-<label>AP Password (8-63 chars)<input type="password" id="ap-pass" maxlength="64" autocomplete="new-password"></label>
-<button class="btn primary block" id="ap-save">Save AP Settings</button>
-<div class="help">AP IP: <code>192.168.4.1</code> - captive portal auto-redirects. When AP is disabled, a fallback AP starts automatically after 30s of STA failure for recovery.</div>
+<div class="actions" style="margin-top:16px">
+<button class="btn warn" id="resetPins">Restore Default GPIO Map</button>
 </div>
 </section>
 
-<section class="pg" id="pg-mqtt">
-<h1>MQTT Settings</h1>
-<div class="form-card">
-<label class="checkbox"><input type="checkbox" id="mqtt-enabled"> Enable MQTT</label>
-<label>Broker Host<input type="text" id="mqtt-host" maxlength="64" autocomplete="off"></label>
-<div class="form-row">
-<label>Port<input type="number" id="mqtt-port" min="1" max="65535"></label>
-<label>Client ID<input type="text" id="mqtt-client" maxlength="32" autocomplete="off"></label>
+<section class="view" id="view-wifi">
+<h3 class="sec">WiFi Station</h3>
+<div class="form">
+<div class="row">
+<label>Station Enabled</label>
+<select class="inp" id="staEnabled"><option value="0">Disabled</option><option value="1">Enabled</option></select>
 </div>
-<label>Username<input type="text" id="mqtt-user" maxlength="32" autocomplete="off"></label>
-<label>Password<input type="password" id="mqtt-pass" maxlength="64" autocomplete="new-password"></label>
-<label>Base Topic<input type="text" id="mqtt-topic" maxlength="64" autocomplete="off"></label>
-<button class="btn primary block" id="mqtt-save">Save MQTT Settings</button>
-<div class="help">
-Command: <code>&lt;base&gt;/relay/N/set</code> N=1..16 payload ON/OFF/TOGGLE<br>
-Broadcast: <code>&lt;base&gt;/relay/all/set</code><br>
-State: <code>&lt;base&gt;/relay/N/state</code> (retained)<br>
-Availability: <code>&lt;base&gt;/availability</code> (retained)
+<div class="row">
+<label>Hostname</label>
+<input class="inp" id="staHost" maxlength="31" placeholder="esp32-relay">
 </div>
+<div class="row">
+<label>Available Networks</label>
+<button class="btn primary" id="scanBtn">Scan Networks</button>
+<div class="scanlist" id="scanList"></div>
 </div>
-</section>
-
-<section class="pg" id="pg-system">
-<h1>System</h1>
-<div class="form-card">
-<div id="sys-info" class="help" style="margin-bottom:16px"></div>
-<div class="row-btns">
-<button class="btn warn" id="sys-reboot">Reboot</button>
-<button class="btn danger" id="sys-factory">Factory Reset</button>
+<div class="row">
+<label>SSID</label>
+<input class="inp" id="staSsid" maxlength="32" placeholder="Network name">
 </div>
-<div class="help" style="margin-top:16px">
-Hold GPIO0 (boot) for 5 seconds to force factory reset and reboot.
+<div class="row">
+<label>Password</label>
+<input class="inp" id="staPass" type="password" maxlength="64" placeholder="Password">
+</div>
+<div class="actions">
+<button class="btn primary" id="staSave">Save Station Settings</button>
 </div>
 </div>
 </section>
 
+<section class="view" id="view-ap">
+<h3 class="sec">WiFi Access Point</h3>
+<div class="form">
+<div class="row">
+<label>Access Point Enabled</label>
+<select class="inp" id="apEnabled"><option value="0">Disabled</option><option value="1">Enabled</option></select>
+</div>
+<div class="row">
+<label>AP SSID</label>
+<input class="inp" id="apSsid" maxlength="32">
+</div>
+<div class="row">
+<label>AP Password</label>
+<input class="inp" id="apPass" type="password" maxlength="64">
+<div class="hint">Leave empty for an open network, otherwise use at least 8 characters.</div>
+</div>
+<div class="grid2">
+<div class="row"><label>Channel</label><input class="inp" id="apChannel" type="number" min="1" max="13"></div>
+<div class="row"><label>Hidden</label><select class="inp" id="apHidden"><option value="0">No</option><option value="1">Yes</option></select></div>
+</div>
+<div class="actions">
+<button class="btn primary" id="apSave">Save Access Point Settings</button>
+</div>
+<div class="hint">Captive portal redirects every request to http://192.168.4.1/</div>
+</div>
+</section>
+
+<section class="view" id="view-mqtt">
+<h3 class="sec">MQTT Broker</h3>
+<div class="form">
+<div class="row">
+<label>MQTT Enabled</label>
+<select class="inp" id="mqEnabled"><option value="0">Disabled</option><option value="1">Enabled</option></select>
+</div>
+<div class="grid2">
+<div class="row"><label>Broker Host</label><input class="inp" id="mqHost" maxlength="63" placeholder="192.168.1.10"></div>
+<div class="row"><label>Broker Port</label><input class="inp" id="mqPort" type="number" min="1" max="65535"></div>
+</div>
+<div class="grid2">
+<div class="row"><label>Username</label><input class="inp" id="mqUser" maxlength="32"></div>
+<div class="row"><label>Password</label><input class="inp" id="mqPass" type="password" maxlength="64"></div>
+</div>
+<div class="row"><label>Client ID</label><input class="inp" id="mqClient" maxlength="39"></div>
+<div class="row"><label>Base Topic</label><input class="inp" id="mqBase" maxlength="39"></div>
+<div class="grid2">
+<div class="row"><label>Keep Alive Seconds</label><input class="inp" id="mqKeep" type="number" min="10" max="3600"></div>
+<div class="row"><label>Retain State</label><select class="inp" id="mqRetain"><option value="0">No</option><option value="1">Yes</option></select></div>
+</div>
+<div class="actions">
+<button class="btn primary" id="mqSave">Save MQTT Settings</button>
+</div>
+<div class="hint" id="mqHint">Command topics: BASE/relay/N/set with ON, OFF, TOGGLE, STATUS. Also BASE/cmd with N:ACTION or all:ACTION.</div>
+</div>
+</section>
+
+<section class="view" id="view-system">
+<h3 class="sec">System</h3>
+<div class="cards">
+<div class="card"><div class="k">Firmware</div><div class="v" id="sysFw">-</div></div>
+<div class="card"><div class="k">Uptime</div><div class="v" id="sysUp">-</div></div>
+<div class="card"><div class="k">Free Heap</div><div class="v" id="sysHeap">-</div></div>
+<div class="card"><div class="k">Config Revision</div><div class="v" id="sysSeq">-</div></div>
+</div>
+<h3 class="sec">Maintenance</h3>
+<div class="form">
+<div class="row">
+<label>Restore Relay State After Reboot</label>
+<select class="inp" id="restoreState"><option value="0">Disabled</option><option value="1">Enabled</option></select>
+<div class="hint">When enabled the relay state is written to flash at most once per hour to protect the storage.</div>
+</div>
+<div class="actions">
+<button class="btn primary" id="restoreSave">Save Persistence Setting</button>
+</div>
+<div class="actions" style="margin-top:22px">
+<button class="btn warn" id="rebootBtn">Reboot Device</button>
+<button class="btn danger" id="factoryBtn">Factory Reset</button>
+</div>
+<div class="hint">Hold the BOOT button (GPIO0) for 5 seconds to perform a factory reset at any time.</div>
+</div>
+</section>
+
+</div>
 </main>
 </div>
-<script>
+<div class="modal" id="modal">
+<div class="box">
+<h4 id="modalTitle">Rename Relay</h4>
+<input class="inp" id="modalInput" maxlength="23">
+<div class="actions" style="margin-top:16px">
+<button class="btn primary" id="modalSave">Save</button>
+<button class="btn" id="modalCancel">Cancel</button>
+</div>
+</div>
+</div>
+<div class="toast" id="toast"></div>
+)RAWH2";
+
+static const char HTML_SCRIPT[] PROGMEM = R"RAWH3(<script>
 (function(){
-var api={
- get:function(u){return fetch(u,{cache:'no-store'}).then(function(r){return r.json();});},
- post:function(u,d){return fetch(u,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(d||{})}).then(function(r){return r.json();});}
-};
-var toastTimer=null;
-function toast(msg,cls){
- var t=document.getElementById('toast');
- t.className='toast show '+(cls||'');
- t.textContent=msg;
- clearTimeout(toastTimer);
- toastTimer=setTimeout(function(){t.className='toast';},2500);
-}
-function fmtUp(s){
- s=Math.floor(s/1000);var d=Math.floor(s/86400);s-=d*86400;
- var h=Math.floor(s/3600);s-=h*3600;var m=Math.floor(s/60);s-=m*60;
- var p='';if(d)p+=d+'d ';if(h||d)p+=h+'h ';p+=m+'m '+s+'s';return p;
-}
-function fmtHeap(b){return (b/1024).toFixed(1)+' KB';}
-function esc(s){return String(s).replace(/[&<>"']/g,function(c){return({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'})[c];});}
+'use strict';
+var $=function(s,r){return (r||document).querySelector(s);};
+var $$=function(s,r){return Array.prototype.slice.call((r||document).querySelectorAll(s));};
+var STATUS=null,CFG=null,ALLOWED=[],curView='dashboard',scanTimer=null,renameCh=-1,tapCh=-1,tapTime=0;
+var titles={dashboard:'Dashboard',relays:'Relay Control',relaysettings:'Relay Settings',wifi:'WiFi Station',ap:'WiFi Access Point',mqtt:'MQTT Settings',system:'System'};
 
-var pages=['dashboard','relays','wifi-sta','wifi-ap','mqtt','system'];
-function showPage(name){
- pages.forEach(function(p){
-  document.getElementById('pg-'+p).classList.toggle('active',p===name);
- });
- document.querySelectorAll('#nav a').forEach(function(a){
-  a.classList.toggle('active',a.dataset.p===name);
- });
- if(name==='dashboard')loadDashboard();
- if(name==='relays')loadRelays();
- if(name==='wifi-sta')loadSta();
- if(name==='wifi-ap')loadAp();
- if(name==='mqtt')loadMqtt();
- if(name==='system')loadSystem();
+function enc(p){var o=[];for(var k in p){if(Object.prototype.hasOwnProperty.call(p,k)){o.push(encodeURIComponent(k)+'='+encodeURIComponent(p[k]));}}return o.join('&');}
+function api(path,params){var opt={method:params?'POST':'GET',cache:'no-store'};if(params){opt.headers={'Content-Type':'application/x-www-form-urlencoded'};opt.body=enc(params);}return fetch(path,opt).then(function(r){return r.json();});}
+function esc(s){return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');}
+function toast(msg,kind){var t=$('#toast');t.textContent=msg;t.className='toast show'+(kind?' '+kind:'');clearTimeout(t._h);t._h=setTimeout(function(){t.className='toast';},2600);}
+function fmtUp(sec){sec=Math.floor(sec||0);var d=Math.floor(sec/86400),h=Math.floor(sec%86400/3600),m=Math.floor(sec%3600/60),s=sec%60,o='';if(d)o+=d+'d ';if(d||h)o+=h+'h ';if(d||h||m)o+=m+'m ';o+=s+'s';return o;}
+function fmtBytes(b){if(b>=1048576)return (b/1048576).toFixed(1)+' MB';if(b>=1024)return (b/1024).toFixed(1)+' KB';return b+' B';}
+function openSidebar(){$('#sidebar').classList.add('open');$('#overlay').classList.add('show');}
+function closeSidebar(){$('#sidebar').classList.remove('open');$('#overlay').classList.remove('show');}
+
+function go(v){
+curView=v;
+$$('#sidebar nav button').forEach(function(b){b.classList.toggle('active',b.getAttribute('data-view')===v);});
+$$('.view').forEach(function(s){s.classList.toggle('active',s.id==='view-'+v);});
+$('#pageTitle').textContent=titles[v]||v;
+closeSidebar();
+if(v!=='dashboard'&&v!=='relays'){loadConfig();}
 }
-document.querySelectorAll('#nav a').forEach(function(a){
- a.addEventListener('click',function(){showPage(a.dataset.p);});
+
+function buildGrids(){
+var dg=$('#dashGrid');dg.innerHTML='';
+var rg=$('#relayGrid');rg.innerHTML='';
+for(var i=0;i<16;i++){
+var d=document.createElement('div');
+d.className='relaycard';d.setAttribute('data-ch',i);
+d.innerHTML='<div class="rname" data-name="'+i+'">Relay '+(i+1)+'</div><div class="rpin">GPIO -</div><div class="switch" data-sw="'+i+'"></div>';
+dg.appendChild(d);
+var r=document.createElement('div');
+r.className='relaycard';r.setAttribute('data-ch',i);
+r.innerHTML='<div class="rhead"><span class="rnum">'+(i+1)+'</span><span class="rname" data-name="'+i+'">Relay '+(i+1)+'</span></div>'
++'<div class="rpin">GPIO -</div>'
++'<div class="rbtns"><button class="btn ok" data-on="'+i+'">ON</button><button class="btn" data-off="'+i+'">OFF</button></div>'
++'<div class="rstate">OFF</div>';
+rg.appendChild(r);
+}
+}
+
+function updateRelays(){
+if(!STATUS)return;
+var rs=STATUS.relays,active=0;
+$$('[data-ch]').forEach(function(card){
+var i=parseInt(card.getAttribute('data-ch'),10),r=rs[i];
+if(!r)return;
+card.querySelectorAll('[data-name]').forEach(function(n){n.textContent=r.n;});
+var pn=card.querySelector('.rpin');if(pn)pn.textContent='GPIO '+r.p;
+var sw=card.querySelector('.switch');if(sw)sw.classList.toggle('on',!!r.s);
+var st=card.querySelector('.rstate');if(st){st.textContent=r.s?'ON':'OFF';st.className='rstate '+(r.s?'on':'');}
+card.classList.toggle('active',!!r.s);
+if(r.s)active++;
+});
+$('#dActive').textContent=active+' / 16';
+}
+
+function updateStatus(){
+api('/api/status').then(function(s){
+STATUS=s;
+$('#dUptime').textContent=fmtUp(s.uptime);
+$('#dHeap').textContent=fmtBytes(s.heap);
+$('#dMode').textContent=s.modeText;
+$('#dIp').textContent=s.ip||'-';
+$('#dRssi').textContent=(s.rssi===0||s.rssi===255)?'-':(s.rssi+' dBm');
+$('#dMqtt').textContent=s.mqtt?'Connected':'Disconnected';
+$('#dHost').textContent=s.hostname;
+$('#sysFw').textContent=s.fw;
+$('#sysUp').textContent=fmtUp(s.uptime);
+$('#sysHeap').textContent=fmtBytes(s.heap);
+$('#sysSeq').textContent=String(s.seq);
+var pw=$('#pillWifi');
+if(s.wifi===3){pw.textContent='WiFi '+(s.ssid||'');pw.className='pill ok';}
+else if(s.mode===2||s.mode===3){pw.textContent='AP Mode';pw.className='pill warn';}
+else{pw.textContent='WiFi Down';pw.className='pill bad';}
+var pm=$('#pillMqtt');
+if(s.mqtt){pm.textContent='MQTT Online';pm.className='pill ok';}
+else if(s.mqttEnabled){pm.textContent='MQTT Offline';pm.className='pill bad';}
+else{pm.textContent='MQTT Off';pm.className='pill';}
+updateRelays();
+if(!CFG||CFG.seq!==s.seq){loadConfig();}
+}).catch(function(){});
+}
+
+function loadConfig(){
+api('/api/config').then(function(c){
+CFG=c;
+ALLOWED=c.allowed||[];
+fillForms();
+buildPinTable();
+}).catch(function(){});
+}
+
+function fillForms(){
+if(!CFG)return;
+$('#staEnabled').value=String(CFG.sta.enabled);
+$('#staHost').value=CFG.hostname;
+$('#staSsid').value=CFG.sta.ssid;
+$('#staPass').value=CFG.sta.pass;
+$('#apEnabled').value=String(CFG.ap.enabled);
+$('#apSsid').value=CFG.ap.ssid;
+$('#apPass').value=CFG.ap.pass;
+$('#apChannel').value=String(CFG.ap.channel);
+$('#apHidden').value=String(CFG.ap.hidden);
+$('#mqEnabled').value=String(CFG.mqtt.enabled);
+$('#mqHost').value=CFG.mqtt.host;
+$('#mqPort').value=String(CFG.mqtt.port);
+$('#mqUser').value=CFG.mqtt.user;
+$('#mqPass').value=CFG.mqtt.pass;
+$('#mqClient').value=CFG.mqtt.client;
+$('#mqBase').value=CFG.mqtt.base;
+$('#mqKeep').value=String(CFG.mqtt.keepalive);
+$('#mqRetain').value=String(CFG.mqtt.retain);
+$('#restoreState').value=String(CFG.restore);
+$('#sideNote').textContent='v'+CFG.fw;
+}
+
+function buildPinTable(){
+if(!CFG)return;
+var tb=$('#pinTable tbody');tb.innerHTML='';
+for(var i=0;i<16;i++){
+var tr=document.createElement('tr');
+var opts='';
+for(var k=0;k<ALLOWED.length;k++){
+opts+='<option value="'+ALLOWED[k]+'"'+(ALLOWED[k]===CFG.relays[i].p?' selected':'')+'>GPIO '+ALLOWED[k]+'</option>';
+}
+tr.innerHTML='<td>'+(i+1)+'</td>'
++'<td><input class="inp" data-name-in="'+i+'" maxlength="23" value="'+esc(CFG.relays[i].n)+'"></td>'
++'<td><select class="inp" data-pin-sel="'+i+'">'+opts+'</select></td>'
++'<td class="act"><button class="btn sm ok" data-high="'+i+'">HIGH</button><button class="btn sm" data-low="'+i+'">LOW</button></td>';
+tb.appendChild(tr);
+}
+}
+
+function renameRelay(ch){
+renameCh=ch;
+$('#modalTitle').textContent='Rename Relay '+(ch+1);
+$('#modalInput').value=STATUS?STATUS.relays[ch].n:'';
+$('#modal').classList.add('show');
+setTimeout(function(){$('#modalInput').focus();$('#modalInput').select();},60);
+}
+
+function nameTap(ch){
+var now=Date.now();
+if(tapCh===ch&&(now-tapTime)<420){tapCh=-1;renameRelay(ch);}
+else{tapCh=ch;tapTime=now;}
+}
+
+function bindEvents(){
+document.addEventListener('click',function(e){
+var nav=e.target.closest('#sidebar nav button');
+if(nav){go(nav.getAttribute('data-view'));return;}
+var sw=e.target.closest('[data-sw]');
+if(sw){
+var ch=parseInt(sw.getAttribute('data-sw'),10);
+var on=!sw.classList.contains('on');
+sw.classList.toggle('on',on);
+api('/api/relay/set',{ch:ch,on:on?1:0}).catch(function(){});
+return;
+}
+var onBtn=e.target.closest('[data-on]');
+if(onBtn){api('/api/relay/set',{ch:onBtn.getAttribute('data-on'),on:1});return;}
+var offBtn=e.target.closest('[data-off]');
+if(offBtn){api('/api/relay/set',{ch:offBtn.getAttribute('data-off'),on:0});return;}
+var hi=e.target.closest('[data-high]');
+if(hi){api('/api/relay/set',{ch:hi.getAttribute('data-high'),on:1});return;}
+var lo=e.target.closest('[data-low]');
+if(lo){api('/api/relay/set',{ch:lo.getAttribute('data-low'),on:0});return;}
+var nm=e.target.closest('#relayGrid [data-name]');
+if(nm){nameTap(parseInt(nm.getAttribute('data-name'),10));return;}
+if(e.target.id==='overlay'||e.target.id==='menuBtn'){if(e.target.id==='menuBtn')openSidebar();else closeSidebar();}
+});
+$('#overlay').addEventListener('click',closeSidebar);
+$('#menuBtn').addEventListener('click',openSidebar);
+
+$('#allOn').addEventListener('click',function(){api('/api/relay/all',{on:1}).then(function(){toast('All relays ON','ok');});});
+$('#allOff').addEventListener('click',function(){api('/api/relay/all',{on:0}).then(function(){toast('All relays OFF','ok');});});
+
+$('#pinTable').addEventListener('change',function(e){
+var sel=e.target.closest('[data-pin-sel]');
+if(sel){
+var ch=parseInt(sel.getAttribute('data-pin-sel'),10);
+var pin=parseInt(sel.value,10);
+api('/api/relay/pin',{ch:ch,pin:pin}).then(function(r){
+if(r.ok){toast('GPIO '+pin+' assigned to relay '+(ch+1),'ok');loadConfig();}
+else{toast(r.error||'Assignment failed','err');loadConfig();}
+});
+return;
+}
+var nin=e.target.closest('[data-name-in]');
+if(nin){
+var c=parseInt(nin.getAttribute('data-name-in'),10);
+var v=nin.value.trim()||('Relay '+(c+1));
+api('/api/relay/name',{ch:c,name:v}).then(function(r){
+if(r.ok){toast('Name saved','ok');loadConfig();}else{toast(r.error||'Save failed','err');}
+});
+}
 });
 
-var curCfg=null;
-var relayMeta=[];
-
-function relayName(i){return (relayMeta[i]&&relayMeta[i].name)||('CH'+(i+1));}
-
-function attachNameEdit(span,idx){
- var lastTap=0;
- span.addEventListener('click',function(e){
-  e.preventDefault();e.stopPropagation();
-  var now=Date.now();
-  if(now-lastTap<400){startEdit(span,idx);lastTap=0;return;}
-  lastTap=now;
- });
-}
-function startEdit(span,idx){
- var current=span.textContent;
- var input=document.createElement('input');
- input.type='text';
- input.value=current;
- input.maxLength=16;
- input.className='name-input';
- input.setAttribute('enterkeyhint','done');
- span.classList.add('editing');
- span.parentNode.insertBefore(input,span);
- input.focus();
- input.select();
- setTimeout(function(){try{input.scrollIntoView({block:'center',behavior:'smooth'});}catch(e){}},100);
- var done=false;
- function finish(save){
-  if(done)return;done=true;
-  var newName=save?(input.value.trim()):current;
-  if(newName===current){
-   span.classList.remove('editing');
-   input.parentNode.removeChild(input);
-   return;
-  }
-  api.post('/api/relay/name',{idx:idx+1,name:newName}).then(function(r){
-   if(r.ok){
-    relayMeta[idx].name=newName;
-    span.textContent=newName||('CH'+(idx+1));
-    toast('Renamed','ok');
-   }else{
-    toast(r.error||'Rename failed','err');
-   }
-   span.classList.remove('editing');
-   input.parentNode.removeChild(input);
-  }).catch(function(){
-   toast('Network error','err');
-   span.classList.remove('editing');
-   if(input.parentNode)input.parentNode.removeChild(input);
-  });
- }
- input.addEventListener('blur',function(){finish(true);});
- input.addEventListener('keydown',function(e){
-  if(e.key==='Enter'){e.preventDefault();input.blur();}
-  else if(e.key==='Escape'){e.preventDefault();finish(false);}
- });
-}
-
-function buildRelayCard(i,showAdvanced){
- var meta=relayMeta[i]||{s:0};
- var name=meta.name||('CH'+(i+1));
- var h='<div class="relay-card">';
- h+='<div class="relay-hdr">';
- h+='<span class="relay-led'+(meta.s?' on':'')+'" id="rl-'+i+'"></span>';
- h+='<span class="relay-name" id="rn-'+i+'" data-i="'+i+'">'+esc(name)+'</span>';
- h+='</div>';
- h+='<div class="relay-btns">';
- h+='<button class="btn success" data-i="'+i+'" data-on="1">ON</button>';
- h+='<button class="btn danger" data-i="'+i+'" data-on="0">OFF</button>';
- h+='</div>';
- if(showAdvanced){
-  var pins=curCfg?curCfg.relay_pins:[],inv=curCfg?curCfg.relay_inverted:[],def=curCfg?curCfg.relay_default:[];
-  var opts=[23,32,33,25,26,27,14,13,1,3,19,18,5,4,2,15];
-  h+='<details class="relay-adv"><summary>Advanced</summary><div class="relay-edit">';
-  h+='<label>Pin<select id="rp-'+i+'">';
-  opts.forEach(function(p){h+='<option value="'+p+'"'+(pins[i]===p?' selected':'')+'>GPIO'+p+'</option>';});
-  h+='</select></label>';
-  h+='<label class="chk"><input type="checkbox" id="ri-'+i+'"'+(inv[i]?' checked':'')+'> Inverted</label>';
-  h+='<label class="chk"><input type="checkbox" id="rd-'+i+'"'+(def[i]?' checked':'')+'> Default ON</label>';
-  h+='</div></details>';
- }
- h+='</div>';
- return h;
-}
-
-function wireRelayCard(root){
- root.querySelectorAll('.relay-name').forEach(function(sp){
-  attachNameEdit(sp,parseInt(sp.dataset.i));
- });
- root.querySelectorAll('.relay-btns button').forEach(function(b){
-  b.addEventListener('click',function(){
-   var i=parseInt(b.dataset.i);
-   var on=parseInt(b.dataset.on);
-   api.post('/api/relay/set',{idx:i+1,on:on}).then(function(r){
-    if(r.ok){
-     relayMeta[i].s=on;
-     var led=document.getElementById('rl-'+i);
-     if(led)led.classList.toggle('on',!!on);
-    }else toast(r.error||'Failed','err');
-   });
-  });
- });
-}
-
-function loadDashboard(){
- api.get('/api/status').then(function(s){
-  document.getElementById('d-fw').textContent=s.firmware||'-';
-  document.getElementById('d-uptime').textContent=fmtUp(s.uptime_ms||0);
-  var heapEl=document.getElementById('d-heap');
-  heapEl.textContent=fmtHeap(s.free_heap||0);
-  heapEl.className='val '+(s.free_heap>50000?'ok':s.free_heap>20000?'warn':'err');
-  var w=s.wifi||{};
-  var wEl=document.getElementById('d-wifi');
-  if(w.sta_connected){wEl.textContent=w.sta_ip;wEl.className='val ok';}
-  else if(w.ap_running){wEl.textContent=(w.ap_fallback?'AP fallback ':'AP ')+(w.ap_ssid||'');wEl.className='val warn';}
-  else{wEl.textContent='Down';wEl.className='val err';}
-  var m=s.mqtt||{};
-  var mEl=document.getElementById('d-mqtt');
-  if(m.connected){mEl.textContent='Connected';mEl.className='val ok';}
-  else if(m.enabled){mEl.textContent='Enabled';mEl.className='val warn';}
-  else{mEl.textContent='Disabled';mEl.className='val';}
-  var rs=s.relays||[];
-  relayMeta=rs.map(function(x){return {s:x.s,name:x.name||''};});
-  var on=rs.filter(function(x){return x.s===1;}).length;
-  document.getElementById('d-relays').textContent=on+' / 16';
-  var g=document.getElementById('d-relay-grid');
-  var html='';
-  for(var i=0;i<16;i++)html+=buildRelayCard(i,false);
-  g.innerHTML=html;
-  wireRelayCard(g);
- });
-}
-setInterval(function(){
- if(document.getElementById('pg-dashboard').classList.contains('active'))loadDashboard();
-},3000);
-
-function loadRelays(){
- Promise.all([api.get('/api/config'),api.get('/api/status')]).then(function(res){
-  var r=res[0],s=res[1];
-  if(!r.ok){toast('Config load failed','err');return;}
-  curCfg=r.config;
-  var rs=s.relays||[];
-  relayMeta=rs.map(function(x){return {s:x.s,name:x.name||''};});
-  var g=document.getElementById('relay-grid');
-  var html='';
-  for(var i=0;i<16;i++)html+=buildRelayCard(i,true);
-  g.innerHTML=html;
-  wireRelayCard(g);
- });
-}
-
-document.getElementById('all-on').addEventListener('click',function(){
- api.post('/api/relay/set',{idx:0,on:1}).then(function(r){
-  if(r.ok){toast('All ON','ok');loadRelays();}else toast(r.error||'Failed','err');
- });
+$('#resetPins').addEventListener('click',function(){
+if(!confirm('Restore the default GPIO map for all channels?'))return;
+api('/api/relay/pin/default',{}).then(function(r){
+if(r.ok){toast('Default GPIO map restored','ok');loadConfig();}else{toast(r.error||'Failed','err');}
 });
-document.getElementById('all-off').addEventListener('click',function(){
- api.post('/api/relay/set',{idx:0,on:0}).then(function(r){
-  if(r.ok){toast('All OFF','ok');loadRelays();}else toast(r.error||'Failed','err');
- });
-});
-document.getElementById('all-toggle').addEventListener('click',function(){
- api.post('/api/relay/set',{idx:0,toggle:1}).then(function(r){
-  if(r.ok){toast('Toggled all','ok');loadRelays();}else toast(r.error||'Failed','err');
- });
-});
-document.getElementById('save-relays').addEventListener('click',function(){
- var pins=[],inv=[],def=[];
- for(var i=0;i<16;i++){
-  pins.push(parseInt(document.getElementById('rp-'+i).value));
-  inv.push(document.getElementById('ri-'+i).checked?1:0);
-  def.push(document.getElementById('rd-'+i).checked?1:0);
- }
- var seen={},dup=false;
- pins.forEach(function(p){if(seen[p])dup=true;seen[p]=1;});
- if(dup){toast('Duplicate GPIO','err');return;}
- api.post('/api/config',{relay_pins:pins,relay_inverted:inv,relay_default:def}).then(function(r){
-  if(r.ok){toast('Pin config saved','ok');}else toast(r.error||'Failed','err');
- });
 });
 
-function loadSta(){
- api.get('/api/config').then(function(r){
-  if(!r.ok){toast('Config load failed','err');return;}
-  curCfg=r.config;
-  document.getElementById('sta-ssid').value=curCfg.sta_ssid||'';
-  document.getElementById('sta-pass').value=curCfg.sta_pass||'';
-  document.getElementById('sta-host').value=curCfg.hostname||'';
-  api.get('/api/status').then(function(s){
-   var w=s.wifi||{};
-   var info=document.getElementById('sta-info');
-   if(w.sta_connected){info.innerHTML='Connected to <b>'+esc(w.sta_ssid||'')+'</b> IP <b>'+esc(w.sta_ip||'')+'</b> RSSI '+(w.rssi||0)+' dBm';}
-   else{info.textContent='Not connected';}
-  });
- });
-}
-document.getElementById('sta-save').addEventListener('click',function(){
- api.post('/api/config',{
-  sta_ssid:document.getElementById('sta-ssid').value,
-  sta_pass:document.getElementById('sta-pass').value,
-  hostname:document.getElementById('sta-host').value
- }).then(function(r){
-  if(r.ok)toast('Saved reconnecting','ok');else toast(r.error||'Failed','err');
- });
-});
-document.getElementById('sta-scan').addEventListener('click',function(){
- var res=document.getElementById('sta-scan-res');
- res.innerHTML='<div class="scan-empty">Scanning...</div>';
- api.post('/api/wifi/scan',{}).then(function(r){
-  if(!r.ok){res.innerHTML='<div class="scan-empty">Scan failed</div>';return;}
-  var poll=setInterval(function(){
-   api.get('/api/wifi/scan').then(function(s){
-    if(s.status==='running')return;
-    clearInterval(poll);
-    if(s.status!=='done'){res.innerHTML='<div class="scan-empty">Scan failed</div>';return;}
-    if(!s.networks||!s.networks.length){res.innerHTML='<div class="scan-empty">No networks</div>';return;}
-    var h='';
-    s.networks.sort(function(a,b){return b.rssi-a.rssi;}).forEach(function(n){
-     h+='<div class="scan-item" data-ssid="'+esc(encodeURIComponent(n.ssid))+'"><span>'+esc(n.ssid)+'</span><span class="rssi">'+n.rssi+' dBm</span></div>';
-    });
-    res.innerHTML=h;
-    res.querySelectorAll('.scan-item').forEach(function(el){
-     el.addEventListener('click',function(){
-      document.getElementById('sta-ssid').value=decodeURIComponent(el.dataset.ssid);
-     });
-    });
-   });
-  },600);
- });
+$('#scanBtn').addEventListener('click',function(){
+$('#scanList').innerHTML='<div class="hint">Scanning networks...</div>';
+api('/api/wifi/scan/start').then(function(){pollScan();}).catch(function(){$('#scanList').innerHTML='<div class="hint">Scan failed.</div>';});
 });
 
-function loadAp(){
- api.get('/api/config').then(function(r){
-  if(!r.ok)return;
-  curCfg=r.config;
-  document.getElementById('ap-enabled').checked=!!curCfg.ap_enabled;
-  document.getElementById('ap-ssid').value=curCfg.ap_ssid||'';
-  document.getElementById('ap-pass').value=curCfg.ap_pass||'';
- });
+function pollScan(){
+clearTimeout(scanTimer);
+api('/api/wifi/scan/result').then(function(r){
+if(r.state===-1){scanTimer=setTimeout(pollScan,700);return;}
+if(r.state<0){$('#scanList').innerHTML='<div class="hint">No networks found.</div>';return;}
+var html='';
+r.nets.forEach(function(n){
+html+='<div class="scanitem" data-ssid="'+esc(n.s)+'"><span class="si-name">'+esc(n.s)+'</span><span class="si-meta">'+n.r+' dBm'+(n.e?' &middot; secured':'')+'</span></div>';
+});
+$('#scanList').innerHTML=html||'<div class="hint">No networks found.</div>';
+}).catch(function(){$('#scanList').innerHTML='<div class="hint">Scan failed.</div>';});
 }
-document.getElementById('ap-save').addEventListener('click',function(){
- api.post('/api/config',{
-  ap_enabled:document.getElementById('ap-enabled').checked?1:0,
-  ap_ssid:document.getElementById('ap-ssid').value,
-  ap_pass:document.getElementById('ap-pass').value
- }).then(function(r){
-  if(r.ok)toast('Saved','ok');else toast(r.error||'Failed','err');
- });
+
+$('#scanList').addEventListener('click',function(e){
+var it=e.target.closest('.scanitem');
+if(it){$('#staSsid').value=it.getAttribute('data-ssid');$('#staPass').focus();}
 });
 
-function loadMqtt(){
- api.get('/api/config').then(function(r){
-  if(!r.ok)return;
-  curCfg=r.config;
-  document.getElementById('mqtt-enabled').checked=!!curCfg.mqtt_enabled;
-  document.getElementById('mqtt-host').value=curCfg.mqtt_host||'';
-  document.getElementById('mqtt-port').value=curCfg.mqtt_port||1883;
-  document.getElementById('mqtt-client').value=curCfg.mqtt_client_id||'';
-  document.getElementById('mqtt-user').value=curCfg.mqtt_user||'';
-  document.getElementById('mqtt-pass').value=curCfg.mqtt_pass||'';
-  document.getElementById('mqtt-topic').value=curCfg.mqtt_base_topic||'';
- });
-}
-document.getElementById('mqtt-save').addEventListener('click',function(){
- api.post('/api/config',{
-  mqtt_enabled:document.getElementById('mqtt-enabled').checked?1:0,
-  mqtt_host:document.getElementById('mqtt-host').value,
-  mqtt_port:parseInt(document.getElementById('mqtt-port').value)||1883,
-  mqtt_client_id:document.getElementById('mqtt-client').value,
-  mqtt_user:document.getElementById('mqtt-user').value,
-  mqtt_pass:document.getElementById('mqtt-pass').value,
-  mqtt_base_topic:document.getElementById('mqtt-topic').value
- }).then(function(r){
-  if(r.ok)toast('Saved','ok');else toast(r.error||'Failed','err');
- });
+$('#staSave').addEventListener('click',function(){
+api('/api/wifi/sta',{enabled:$('#staEnabled').value,ssid:$('#staSsid').value,pass:$('#staPass').value,hostname:$('#staHost').value})
+.then(function(r){if(r.ok){toast('Station settings saved','ok');loadConfig();}else{toast(r.error||'Save failed','err');}});
 });
 
-function loadSystem(){
- api.get('/api/status').then(function(s){
-  var h='';
-  h+='Firmware: '+esc(s.firmware)+'<br>';
-  h+='Uptime: '+fmtUp(s.uptime_ms||0)+'<br>';
-  h+='Free heap: '+fmtHeap(s.free_heap||0)+'<br>';
-  h+='Min free heap: '+fmtHeap(s.min_free_heap||0)+'<br>';
-  h+='WiFi mode: '+esc((s.wifi&&s.wifi.mode)||'-')+'<br>';
-  h+='STA IP: '+esc((s.wifi&&s.wifi.sta_ip)||'-')+'<br>';
-  h+='AP IP: '+esc((s.wifi&&s.wifi.ap_ip)||'-')+'<br>';
-  h+='AP Fallback: '+(s.wifi&&s.wifi.ap_fallback?'active':'inactive')+'<br>';
-  h+='MQTT: '+(s.mqtt&&s.mqtt.connected?'connected':'disconnected');
-  document.getElementById('sys-info').innerHTML=h;
- });
-}
-document.getElementById('sys-reboot').addEventListener('click',function(){
- if(confirm('Reboot now?'))api.post('/api/reboot',{}).then(function(){toast('Rebooting...','ok');});
-});
-document.getElementById('sys-factory').addEventListener('click',function(){
- if(confirm('Factory reset? All settings will be erased.'))api.post('/api/factory-reset',{}).then(function(){toast('Resetting...','ok');});
+$('#apSave').addEventListener('click',function(){
+api('/api/wifi/ap',{enabled:$('#apEnabled').value,ssid:$('#apSsid').value,pass:$('#apPass').value,channel:$('#apChannel').value,hidden:$('#apHidden').value})
+.then(function(r){if(r.ok){toast('Access point settings saved','ok');loadConfig();}else{toast(r.error||'Save failed','err');}});
 });
 
-showPage('dashboard');
+$('#mqSave').addEventListener('click',function(){
+api('/api/mqtt',{enabled:$('#mqEnabled').value,host:$('#mqHost').value,port:$('#mqPort').value,user:$('#mqUser').value,pass:$('#mqPass').value,client:$('#mqClient').value,base:$('#mqBase').value,keepalive:$('#mqKeep').value,retain:$('#mqRetain').value})
+.then(function(r){if(r.ok){toast('MQTT settings saved','ok');loadConfig();}else{toast(r.error||'Save failed','err');}});
+});
+
+$('#restoreSave').addEventListener('click',function(){
+api('/api/system/persist',{restore:$('#restoreState').value})
+.then(function(r){if(r.ok){toast('Persistence setting saved','ok');loadConfig();}else{toast(r.error||'Save failed','err');}});
+});
+
+$('#rebootBtn').addEventListener('click',function(){
+if(!confirm('Reboot the device now?'))return;
+api('/api/system/reboot',{}).then(function(){toast('Rebooting','ok');});
+});
+
+$('#factoryBtn').addEventListener('click',function(){
+if(!confirm('Factory reset erases all settings. Continue?'))return;
+if(!confirm('Confirm factory reset?'))return;
+api('/api/system/factory',{}).then(function(){toast('Factory reset in progress','ok');});
+});
+
+$('#modalCancel').addEventListener('click',function(){$('#modal').classList.remove('show');});
+$('#modalSave').addEventListener('click',function(){
+if(renameCh<0){$('#modal').classList.remove('show');return;}
+var v=$('#modalInput').value.trim()||('Relay '+(renameCh+1));
+api('/api/relay/name',{ch:renameCh,name:v}).then(function(r){
+$('#modal').classList.remove('show');
+if(r.ok){toast('Name saved','ok');loadConfig();}else{toast(r.error||'Save failed','err');}
+});
+});
+$('#modalInput').addEventListener('keydown',function(e){if(e.key==='Enter')$('#modalSave').click();});
+
+document.addEventListener('visibilitychange',function(){
+if(document.hidden){clearTimeout(scanTimer);}
+else{updateStatus();}
+});
+}
+
+buildGrids();
+bindEvents();
+updateStatus();
+setInterval(function(){if(!document.hidden)updateStatus();},2500);
+setInterval(function(){if(!document.hidden&&(curView==='dashboard'||curView==='relays'))updateStatus();},2500);
 })();
 </script>
 </body>
-</html>
-)HTMLEOF";
+</html>)RAWH3";
 
 // ======================================================
-// Section: Web Handlers - Helpers
+// SECTION: Web Request Handlers
 // ======================================================
-template <size_t N>
-static void sendJson(StaticJsonDocument<N>& doc) {
-  char out[4096];
-  size_t n = serializeJson(doc, out, sizeof(out));
-  if (n == 0) {
-    g_server.send(500, "application/json", "{\"ok\":false,\"error\":\"serialize\"}");
-    return;
-  }
-  g_server.sendHeader("Cache-Control", "no-cache");
-  g_server.send(200, "application/json", out);
-}
 
-static void sendError(int code, const char* msg) {
-  StaticJsonDocument<256> d;
-  d["ok"]    = false;
-  d["error"] = msg;
-  char out[256];
-  serializeJson(d, out, sizeof(out));
-  g_server.send(code, "application/json", out);
-}
-
-// ======================================================
-// Section: Web Handlers - Root & Status
-// ======================================================
 static void handleRoot() {
-  g_server.sendHeader("Cache-Control", "no-cache, no-store, must-revalidate");
-  g_server.sendHeader("Pragma", "no-cache");
-  g_server.sendHeader("Expires", "0");
-  g_server.send_P(200, "text/html", INDEX_HTML);
+  g_server.setContentLength(CONTENT_LENGTH_UNKNOWN);
+  g_server.send(200, "text/html", "");
+  g_server.sendContent_P(HTML_HEAD);
+  g_server.sendContent_P(HTML_BODY);
+  g_server.sendContent_P(HTML_SCRIPT);
+  g_server.sendContent("");
 }
 
-static void handleStatus() {
-  StaticJsonDocument<4096> d;
-  d["ok"]            = true;
-  d["firmware"]      = FW_VERSION;
-  d["uptime_ms"]     = (uint64_t)(nowMs() - g_bootTime);
-  d["free_heap"]     = (uint32_t)ESP.getFreeHeap();
-  d["min_free_heap"] = (uint32_t)ESP.getMinFreeHeap();
-
-  JsonObject w = d.createNestedObject("wifi");
-  bool connected = (WiFi.status() == WL_CONNECTED);
-  w["mode"]          = g_apRunning && connected ? "AP+STA" :
-                       g_apRunning ? "AP" : "STA";
-  w["sta_connected"] = connected;
-  if (connected) {
-    w["sta_ssid"] = WiFi.SSID();
-    w["sta_ip"]   = WiFi.localIP().toString();
-    w["rssi"]     = WiFi.RSSI();
-  }
-  w["ap_running"]  = g_apRunning;
-  w["ap_fallback"] = g_apFallbackActive;
-  if (g_apRunning) {
-    w["ap_ssid"] = g_cfg.ap_ssid;
-    w["ap_ip"]   = WiFi.softAPIP().toString();
-  }
-
-  JsonObject m = d.createNestedObject("mqtt");
-  m["enabled"]   = g_cfg.mqtt_enabled != 0;
-  m["connected"] = g_mqttConnected;
-  m["host"]      = g_cfg.mqtt_host;
-  m["port"]      = g_cfg.mqtt_port;
-
-  JsonArray ra = d.createNestedArray("relays");
-  for (uint8_t i = 0; i < NUM_RELAYS; i++) {
-    JsonObject r = ra.createNestedObject();
-    r["n"]    = (uint8_t)(i + 1);
-    r["s"]    = isRelayLogicalOn(i) ? 1 : 0;
-    r["l"]    = g_relayLevel[i] == HIGH ? 1 : 0;
-    r["name"] = g_relayNames[i];
-  }
-
-  sendJson(d);
-}
-
-// ======================================================
-// Section: Web Handlers - Config GET
-// ======================================================
-static void handleGetConfig() {
-  StaticJsonDocument<4096> d;
-  d["ok"] = true;
-  JsonObject c = d.createNestedObject("config");
-  c["sta_ssid"]        = g_cfg.sta_ssid;
-  c["sta_pass"]        = g_cfg.sta_pass;
-  c["hostname"]        = g_cfg.hostname;
-  c["ap_ssid"]         = g_cfg.ap_ssid;
-  c["ap_pass"]         = g_cfg.ap_pass;
-  c["ap_enabled"]      = g_cfg.ap_enabled != 0;
-  c["mqtt_host"]       = g_cfg.mqtt_host;
-  c["mqtt_port"]       = g_cfg.mqtt_port;
-  c["mqtt_user"]       = g_cfg.mqtt_user;
-  c["mqtt_pass"]       = g_cfg.mqtt_pass;
-  c["mqtt_client_id"]  = g_cfg.mqtt_client_id;
-  c["mqtt_base_topic"] = g_cfg.mqtt_base_topic;
-  c["mqtt_enabled"]    = g_cfg.mqtt_enabled != 0;
-  JsonArray pins = c.createNestedArray("relay_pins");
-  JsonArray inv  = c.createNestedArray("relay_inverted");
-  JsonArray def  = c.createNestedArray("relay_default");
-  for (uint8_t i = 0; i < NUM_RELAYS; i++) {
-    pins.add(g_cfg.relay_pins[i]);
-    inv.add(g_cfg.relay_inverted[i]);
-    def.add(g_cfg.relay_default[i]);
-  }
-  sendJson(d);
-}
-
-// ======================================================
-// Section: Web Handlers - Config POST
-// ======================================================
-static bool pinAllowed(uint8_t p) {
-  for (uint8_t i = 0; i < ALLOWED_PINS_COUNT; i++) if (ALLOWED_PINS[i] == p) return true;
-  return false;
-}
-
-static void handlePostConfig() {
-  String body = g_server.arg("plain");
-  StaticJsonDocument<4096> doc;
-  if (deserializeJson(doc, body)) { sendError(400, "bad json"); return; }
-
-  DeviceConfig newCfg = g_cfg;
-
-  if (doc.containsKey("sta_ssid")) {
-    strncpy(newCfg.sta_ssid, doc["sta_ssid"] | "", sizeof(newCfg.sta_ssid) - 1);
-    newCfg.sta_ssid[sizeof(newCfg.sta_ssid) - 1] = 0;
-  }
-  if (doc.containsKey("sta_pass")) {
-    strncpy(newCfg.sta_pass, doc["sta_pass"] | "", sizeof(newCfg.sta_pass) - 1);
-    newCfg.sta_pass[sizeof(newCfg.sta_pass) - 1] = 0;
-  }
-  if (doc.containsKey("hostname")) {
-    strncpy(newCfg.hostname, doc["hostname"] | "", sizeof(newCfg.hostname) - 1);
-    newCfg.hostname[sizeof(newCfg.hostname) - 1] = 0;
-  }
-  if (doc.containsKey("ap_enabled"))
-    newCfg.ap_enabled = doc["ap_enabled"].as<uint8_t>() ? 1 : 0;
-  if (doc.containsKey("ap_ssid")) {
-    strncpy(newCfg.ap_ssid, doc["ap_ssid"] | "", sizeof(newCfg.ap_ssid) - 1);
-    newCfg.ap_ssid[sizeof(newCfg.ap_ssid) - 1] = 0;
-  }
-  if (doc.containsKey("ap_pass")) {
-    strncpy(newCfg.ap_pass, doc["ap_pass"] | "", sizeof(newCfg.ap_pass) - 1);
-    newCfg.ap_pass[sizeof(newCfg.ap_pass) - 1] = 0;
-  }
-  if (newCfg.ap_enabled) {
-    if (strlen(newCfg.ap_ssid) == 0) { sendError(400, "ap_ssid empty"); return; }
-    size_t pl = strlen(newCfg.ap_pass);
-    if (pl > 0 && (pl < 8 || pl > 63)) { sendError(400, "ap_pass must be 8-63 or empty"); return; }
-  }
-  if (doc.containsKey("mqtt_enabled"))
-    newCfg.mqtt_enabled = doc["mqtt_enabled"].as<uint8_t>() ? 1 : 0;
-  if (doc.containsKey("mqtt_host")) {
-    strncpy(newCfg.mqtt_host, doc["mqtt_host"] | "", sizeof(newCfg.mqtt_host) - 1);
-    newCfg.mqtt_host[sizeof(newCfg.mqtt_host) - 1] = 0;
-  }
-  if (doc.containsKey("mqtt_port")) {
-    uint32_t p = doc["mqtt_port"].as<uint32_t>();
-    if (p < 1 || p > 65535) { sendError(400, "invalid mqtt_port"); return; }
-    newCfg.mqtt_port = (uint16_t)p;
-  }
-  if (doc.containsKey("mqtt_user")) {
-    strncpy(newCfg.mqtt_user, doc["mqtt_user"] | "", sizeof(newCfg.mqtt_user) - 1);
-    newCfg.mqtt_user[sizeof(newCfg.mqtt_user) - 1] = 0;
-  }
-  if (doc.containsKey("mqtt_pass")) {
-    strncpy(newCfg.mqtt_pass, doc["mqtt_pass"] | "", sizeof(newCfg.mqtt_pass) - 1);
-    newCfg.mqtt_pass[sizeof(newCfg.mqtt_pass) - 1] = 0;
-  }
-  if (doc.containsKey("mqtt_client_id")) {
-    strncpy(newCfg.mqtt_client_id, doc["mqtt_client_id"] | "", sizeof(newCfg.mqtt_client_id) - 1);
-    newCfg.mqtt_client_id[sizeof(newCfg.mqtt_client_id) - 1] = 0;
-    if (strlen(newCfg.mqtt_client_id) == 0) {
-      uint32_t rnd = esp_random();
-      snprintf(newCfg.mqtt_client_id, sizeof(newCfg.mqtt_client_id),
-               "esp32-16ch-%06X", (unsigned)(rnd & 0xFFFFFFu));
-    }
-  }
-  if (doc.containsKey("mqtt_base_topic")) {
-    strncpy(newCfg.mqtt_base_topic, doc["mqtt_base_topic"] | "", sizeof(newCfg.mqtt_base_topic) - 1);
-    newCfg.mqtt_base_topic[sizeof(newCfg.mqtt_base_topic) - 1] = 0;
-    if (strlen(newCfg.mqtt_base_topic) == 0) {
-      strncpy(newCfg.mqtt_base_topic, DEFAULT_MQTT_TOPIC, sizeof(newCfg.mqtt_base_topic) - 1);
-    }
-  }
-  if (doc.containsKey("relay_pins")) {
-    JsonArray a = doc["relay_pins"].as<JsonArray>();
-    if (a.size() != NUM_RELAYS) { sendError(400, "relay_pins must have 16 entries"); return; }
-    uint8_t seen[40] = {0};
-    for (uint8_t i = 0; i < NUM_RELAYS; i++) {
-      uint8_t p = (uint8_t)(a[i].as<uint32_t>() & 0xFFu);
-      if (!pinAllowed(p))   { sendError(400, "invalid relay pin");   return; }
-      if (seen[p])          { sendError(400, "duplicate relay pin"); return; }
-      seen[p] = 1;
-      newCfg.relay_pins[i] = p;
-    }
-  }
-  if (doc.containsKey("relay_inverted")) {
-    JsonArray a = doc["relay_inverted"].as<JsonArray>();
-    if (a.size() != NUM_RELAYS) { sendError(400, "relay_inverted must have 16 entries"); return; }
-    for (uint8_t i = 0; i < NUM_RELAYS; i++)
-      newCfg.relay_inverted[i] = a[i].as<uint8_t>() ? 1 : 0;
-  }
-  if (doc.containsKey("relay_default")) {
-    JsonArray a = doc["relay_default"].as<JsonArray>();
-    if (a.size() != NUM_RELAYS) { sendError(400, "relay_default must have 16 entries"); return; }
-    for (uint8_t i = 0; i < NUM_RELAYS; i++)
-      newCfg.relay_default[i] = a[i].as<uint8_t>() ? 1 : 0;
-  }
-
-  if (!newCfg.ap_enabled && strlen(newCfg.sta_ssid) == 0) {
-    sendError(400, "cannot disable AP without STA credentials");
-    return;
-  }
-
-  bool wifiChanged  = strcmp(g_cfg.sta_ssid, newCfg.sta_ssid) != 0 ||
-                      strcmp(g_cfg.sta_pass, newCfg.sta_pass) != 0;
-  bool hostChanged  = strcmp(g_cfg.hostname, newCfg.hostname) != 0;
-  bool apChanged    = g_cfg.ap_enabled != newCfg.ap_enabled ||
-                      strcmp(g_cfg.ap_ssid, newCfg.ap_ssid) != 0 ||
-                      strcmp(g_cfg.ap_pass, newCfg.ap_pass) != 0;
-  bool mqttChanged  = g_cfg.mqtt_enabled  != newCfg.mqtt_enabled  ||
-                      strcmp(g_cfg.mqtt_host, newCfg.mqtt_host) != 0 ||
-                      g_cfg.mqtt_port != newCfg.mqtt_port ||
-                      strcmp(g_cfg.mqtt_user, newCfg.mqtt_user) != 0 ||
-                      strcmp(g_cfg.mqtt_pass, newCfg.mqtt_pass) != 0 ||
-                      strcmp(g_cfg.mqtt_client_id, newCfg.mqtt_client_id) != 0 ||
-                      strcmp(g_cfg.mqtt_base_topic, newCfg.mqtt_base_topic) != 0;
-  bool relaysApply  = memcmp(g_cfg.relay_pins, newCfg.relay_pins, NUM_RELAYS) != 0 ||
-                      memcmp(g_cfg.relay_inverted, newCfg.relay_inverted, NUM_RELAYS) != 0;
-
-  if (relaysApply) applyRelayConfig(g_cfg, newCfg);
-
-  g_cfg = newCfg;
-  g_staConfigured = strlen(g_cfg.sta_ssid) > 0;
-  markConfigDirty();
-
-  if (mqttChanged) {
-    if (g_mqttConnected || g_mqttConnecting) g_mqtt.disconnect(true);
-    g_mqttConnected   = false;
-    g_mqttConnecting  = false;
-    g_lastMqttAttempt = 0;
-  }
-
-  if (apChanged) {
-    if (g_apRunning) stopAP();
-    if (g_cfg.ap_enabled) startAP();
-  }
-
-  if (hostChanged && strlen(g_cfg.hostname)) {
-    WiFi.setHostname(g_cfg.hostname);
-  }
-
-  if (wifiChanged) {
-    g_staConnected = false;
-    WiFi.disconnect(false, false);
-    if (g_staConfigured) {
-      WiFi.begin(g_cfg.sta_ssid, g_cfg.sta_pass);
-      g_lastWifiAttempt = nowMs();
-    }
-  }
-
-  if (g_mqttConnected) publishAllRelayStates();
-
-  StaticJsonDocument<128> r;
-  r["ok"] = true;
-  sendJson(r);
-}
-
-// ======================================================
-// Section: Web Handlers - Relay Set
-// ======================================================
-static void handleRelaySet() {
-  String body = g_server.arg("plain");
-  StaticJsonDocument<256> doc;
-  if (deserializeJson(doc, body)) { sendError(400, "bad json"); return; }
-  int idx = doc["idx"] | 0;
-  bool hasOn     = doc.containsKey("on");
-  bool hasLevel  = doc.containsKey("level");
-  bool hasToggle = doc.containsKey("toggle");
-  if (!hasOn && !hasLevel && !hasToggle) { sendError(400, "missing on/level/toggle"); return; }
-  if (idx < 0 || idx > NUM_RELAYS) { sendError(400, "invalid idx"); return; }
-
-  if (hasToggle) {
-    if (idx == 0) {
-      for (uint8_t i = 0; i < NUM_RELAYS; i++) setRelayLogical(i, !isRelayLogicalOn(i));
-    } else {
-      setRelayLogical((uint8_t)(idx - 1), !isRelayLogicalOn((uint8_t)(idx - 1)));
-    }
-  } else if (hasOn) {
-    bool on = doc["on"].as<bool>();
-    if (idx == 0) {
-      for (uint8_t i = 0; i < NUM_RELAYS; i++) setRelayLogical(i, on);
-    } else {
-      setRelayLogical((uint8_t)(idx - 1), on);
-    }
-  } else {
-    uint8_t level = (doc["level"].as<uint8_t>() & 1) ? HIGH : LOW;
-    if (idx == 0) {
-      for (uint8_t i = 0; i < NUM_RELAYS; i++) setRelayLevel(i, level);
-    } else {
-      setRelayLevel((uint8_t)(idx - 1), level);
-    }
-  }
-
-  StaticJsonDocument<128> r;
-  r["ok"] = true;
-  sendJson(r);
-}
-
-// ======================================================
-// Section: Web Handlers - Relay Name
-// ======================================================
-static void handleRelayName() {
-  String body = g_server.arg("plain");
-  StaticJsonDocument<256> doc;
-  if (deserializeJson(doc, body)) { sendError(400, "bad json"); return; }
-  int idx = doc["idx"] | 0;
-  const char* name = doc["name"] | "";
-  if (idx < 1 || idx > NUM_RELAYS) { sendError(400, "invalid idx"); return; }
-  size_t n = strlen(name);
-  if (n > RELAY_NAME_MAX) { sendError(400, "name too long"); return; }
-  memcpy(g_relayNames[idx - 1], name, n);
-  g_relayNames[idx - 1][n] = 0;
-  markNamesDirty();
-  StaticJsonDocument<128> r;
-  r["ok"] = true;
-  sendJson(r);
-}
-
-// ======================================================
-// Section: Web Handlers - WiFi Scan
-// ======================================================
-static void handleWifiScanStart() {
-  StaticJsonDocument<128> r;
-  if (g_scanRunning) {
-    r["ok"] = true;
-    r["status"] = "running";
-    sendJson(r);
-    return;
-  }
-  int16_t ret = WiFi.scanNetworks(true, false);
-  if (ret == WIFI_SCAN_FAILED) {
-    g_scanRunning = false;
-    r["ok"] = false;
-    r["status"] = "failed";
-    r["error"] = "scan failed";
-    sendJson(r);
-    return;
-  }
-  g_scanRunning = true;
-  g_scanStart   = nowMs();
-  r["ok"] = true;
-  r["status"] = "started";
-  sendJson(r);
-}
-
-static void handleWifiScanPoll() {
-  StaticJsonDocument<6144> d;
-  d["ok"] = true;
-  if (!g_scanRunning) { d["status"] = "idle"; sendJson(d); return; }
-
-  int16_t n = WiFi.scanComplete();
-  if (n == WIFI_SCAN_RUNNING) {
-    if ((nowMs() - g_scanStart) > SCAN_TIMEOUT_MS) {
-      WiFi.scanDelete();
-      g_scanRunning = false;
-      d["status"] = "failed";
-    } else {
-      d["status"] = "running";
-    }
-  } else if (n == WIFI_SCAN_FAILED) {
-    WiFi.scanDelete();
-    g_scanRunning = false;
-    d["status"] = "failed";
-  } else {
-    g_scanRunning = false;
-    d["status"] = "done";
-    JsonArray arr = d.createNestedArray("networks");
-    for (int16_t i = 0; i < n; i++) {
-      JsonObject o = arr.createNestedObject();
-      o["ssid"] = WiFi.SSID(i);
-      o["rssi"] = WiFi.RSSI(i);
-      o["enc"]  = (WiFi.encryptionType(i) != WIFI_AUTH_OPEN) ? 1 : 0;
-    }
-    WiFi.scanDelete();
-  }
-  sendJson(d);
-}
-
-// ======================================================
-// Section: Web Handlers - System
-// ======================================================
-static void handleFactoryReset() {
-  StaticJsonDocument<128> r;
-  r["ok"] = true;
-  sendJson(r);
-  g_factoryResetArmed = true;
-}
-
-static void handleReboot() {
-  saveConfigNow(true);
-  if (g_namesDirty) { if (saveRelayNamesNow()) g_namesDirty = false; }
-  StaticJsonDocument<128> r;
-  r["ok"] = true;
-  sendJson(r);
-  delay(100);
-  ESP.restart();
-}
-
-static void handleNotFound() {
-  if (g_apRunning && !g_staConnected) {
-    g_server.sendHeader("Location", "http://192.168.4.1/", true);
-    g_server.send(302, "text/plain", "");
-    return;
-  }
-  g_server.sendHeader("Location", "/", true);
+static void handleCaptiveProbe() {
+  g_server.sendHeader("Location", "http://192.168.4.1/", true);
+  g_server.sendHeader("Cache-Control", "no-store", true);
   g_server.send(302, "text/plain", "");
 }
 
+static void handleNotFound() {
+  uint8_t mode = (uint8_t)WiFi.getMode();
+  if (mode == WIFI_AP || mode == WIFI_AP_STA) {
+    handleCaptiveProbe();
+    return;
+  }
+  g_server.send(404, "text/plain", "Not Found");
+}
+
+static void handleApiStatus() {
+  jsonReset();
+  char ssidEsc[80];
+  char hostEsc[80];
+  jsonEscape(WiFi.SSID().c_str(), ssidEsc, sizeof(ssidEsc));
+  jsonEscape(g_cfg.hostname, hostEsc, sizeof(hostEsc));
+
+  const char* modeText = "Off";
+  switch (WiFi.getMode()) {
+    case WIFI_STA: modeText = "Station"; break;
+    case WIFI_AP: modeText = "Access Point"; break;
+    case WIFI_AP_STA: modeText = "Access Point + Station"; break;
+    default: modeText = "Off"; break;
+  }
+
+  char ipStr[20] = "-";
+  if (WiFi.status() == WL_CONNECTED) {
+    snprintf(ipStr, sizeof(ipStr), "%s", WiFi.localIP().toString().c_str());
+  }
+
+  jsonAdd("{\"fw\":\"%s\",\"uptime\":%llu,\"heap\":%u,\"minheap\":%u,\"seq\":%u,",
+          FW_VERSION,
+          (unsigned long long)(millis64() / 1000ULL),
+          (unsigned)ESP.getFreeHeap(),
+          (unsigned)ESP.getMinFreeHeap(),
+          (unsigned)g_cfg.seq);
+  jsonAdd("\"mode\":%u,\"modeText\":\"%s\",\"wifi\":%u,\"ip\":\"%s\",\"rssi\":%d,\"ssid\":\"%s\",",
+          (unsigned)WiFi.getMode(), modeText, (unsigned)WiFi.status(), ipStr,
+          (int)WiFi.RSSI(), ssidEsc);
+  jsonAdd("\"hostname\":\"%s\",\"mqtt\":%u,\"mqttEnabled\":%u,\"events\":%llu,\"relays\":[",
+          hostEsc,
+          (unsigned)((g_mqttState == MQTT_ST_READY) ? 1 : 0),
+          (unsigned)g_cfg.mqttEnabled,
+          (unsigned long long)g_eventCounter);
+
+  for (uint8_t i = 0; i < RELAY_COUNT; i++) {
+    char nameEsc[80];
+    jsonEscape(g_cfg.names[i], nameEsc, sizeof(nameEsc));
+    jsonAdd("%s{\"n\":\"%s\",\"p\":%u,\"s\":%u,\"c\":%llu}",
+            (i == 0) ? "" : ",",
+            nameEsc,
+            (unsigned)g_cfg.pins[i],
+            (unsigned)(g_relayOn[i] ? 1 : 0),
+            (unsigned long long)g_relayChanges[i]);
+  }
+  jsonAdd("]}");
+  g_server.send(200, "application/json", g_json);
+}
+
+static void handleApiConfig() {
+  jsonReset();
+  char hostEsc[80];
+  char ssidEsc[80];
+  char passEsc[160];
+  char apSsidEsc[80];
+  char apPassEsc[160];
+  char mqHostEsc[160];
+  char mqUserEsc[80];
+  char mqPassEsc[160];
+  char mqClientEsc[96];
+  char mqBaseEsc[96];
+
+  jsonEscape(g_cfg.hostname, hostEsc, sizeof(hostEsc));
+  jsonEscape(g_cfg.staSsid, ssidEsc, sizeof(ssidEsc));
+  jsonEscape(g_cfg.staPass, passEsc, sizeof(passEsc));
+  jsonEscape(g_cfg.apSsid, apSsidEsc, sizeof(apSsidEsc));
+  jsonEscape(g_cfg.apPass, apPassEsc, sizeof(apPassEsc));
+  jsonEscape(g_cfg.mqttHost, mqHostEsc, sizeof(mqHostEsc));
+  jsonEscape(g_cfg.mqttUser, mqUserEsc, sizeof(mqUserEsc));
+  jsonEscape(g_cfg.mqttPass, mqPassEsc, sizeof(mqPassEsc));
+  jsonEscape(g_cfg.mqttClientId, mqClientEsc, sizeof(mqClientEsc));
+  jsonEscape(g_cfg.mqttBase, mqBaseEsc, sizeof(mqBaseEsc));
+
+  char apIpStr[20];
+  snprintf(apIpStr, sizeof(apIpStr), "%s", WiFi.softAPIP().toString().c_str());
+
+  jsonAdd("{\"ok\":1,\"fw\":\"%s\",\"seq\":%u,\"hostname\":\"%s\",\"restore\":%u,",
+          FW_VERSION, (unsigned)g_cfg.seq, hostEsc, (unsigned)g_cfg.restoreState);
+  jsonAdd("\"sta\":{\"enabled\":%u,\"ssid\":\"%s\",\"pass\":\"%s\"},",
+          (unsigned)g_cfg.staEnabled, ssidEsc, passEsc);
+  jsonAdd("\"ap\":{\"enabled\":%u,\"ssid\":\"%s\",\"pass\":\"%s\",\"channel\":%u,\"hidden\":%u,\"ip\":\"%s\"},",
+          (unsigned)g_cfg.apEnabled, apSsidEsc, apPassEsc,
+          (unsigned)g_cfg.apChannel, (unsigned)g_cfg.apHidden, apIpStr);
+  jsonAdd("\"mqtt\":{\"enabled\":%u,\"host\":\"%s\",\"port\":%u,\"user\":\"%s\",\"pass\":\"%s\",\"client\":\"%s\",\"base\":\"%s\",\"keepalive\":%u,\"retain\":%u},",
+          (unsigned)g_cfg.mqttEnabled, mqHostEsc, (unsigned)g_cfg.mqttPort,
+          mqUserEsc, mqPassEsc, mqClientEsc, mqBaseEsc,
+          (unsigned)g_cfg.mqttKeepAlive, (unsigned)g_cfg.mqttRetain);
+
+  jsonAdd("\"allowed\":[");
+  for (uint8_t i = 0; i < kAllowedPinCount; i++) {
+    jsonAdd("%s%u", (i == 0) ? "" : ",", (unsigned)kAllowedPins[i]);
+  }
+  jsonAdd("],\"relays\":[");
+  for (uint8_t i = 0; i < RELAY_COUNT; i++) {
+    char nameEsc[80];
+    jsonEscape(g_cfg.names[i], nameEsc, sizeof(nameEsc));
+    jsonAdd("%s{\"n\":\"%s\",\"p\":%u}", (i == 0) ? "" : ",", nameEsc, (unsigned)g_cfg.pins[i]);
+  }
+  jsonAdd("]}");
+  g_server.send(200, "application/json", g_json);
+}
+
+static void handleApiRelaySet() {
+  int ch = g_server.arg("ch").toInt();
+  int on = g_server.arg("on").toInt();
+  if (ch < 0 || ch >= RELAY_COUNT) {
+    sendJsonError("invalid channel");
+    return;
+  }
+  relaySet((uint8_t)ch, on != 0);
+  sendJsonOk();
+}
+
+static void handleApiRelayAll() {
+  int on = g_server.arg("on").toInt();
+  relaySetAll(on != 0);
+  sendJsonOk();
+}
+
+static void handleApiRelayName() {
+  int ch = g_server.arg("ch").toInt();
+  if (ch < 0 || ch >= RELAY_COUNT) {
+    sendJsonError("invalid channel");
+    return;
+  }
+  char tmp[RELAY_NAME_LEN];
+  copyStr(tmp, g_server.arg("name").c_str(), sizeof(tmp));
+  for (size_t i = 0; tmp[i] != 0; i++) {
+    if ((uint8_t)tmp[i] < 0x20) tmp[i] = ' ';
+  }
+  if (tmp[0] == 0) {
+    snprintf(tmp, sizeof(tmp), "Relay %d", ch + 1);
+  }
+  copyStr(g_cfg.names[ch], tmp, RELAY_NAME_LEN);
+  markConfigDirty();
+  mqttPublishName((uint8_t)ch);
+  sendJsonOk();
+}
+
+static void handleApiRelayPin() {
+  int ch = g_server.arg("ch").toInt();
+  int pin = g_server.arg("pin").toInt();
+  if (ch < 0 || ch >= RELAY_COUNT) {
+    sendJsonError("invalid channel");
+    return;
+  }
+  if (pin < 0 || pin > 255) {
+    sendJsonError("invalid gpio");
+    return;
+  }
+  uint8_t np = (uint8_t)pin;
+  if (!pinAllowed(np)) {
+    sendJsonError("gpio not allowed");
+    return;
+  }
+  if (np == BOOT_BUTTON_PIN) {
+    sendJsonError("gpio reserved for boot button");
+    return;
+  }
+  for (uint8_t i = 0; i < RELAY_COUNT; i++) {
+    if (i != (uint8_t)ch && g_cfg.pins[i] == np) {
+      sendJsonError("gpio already assigned");
+      return;
+    }
+  }
+  uint8_t oldPin = g_cfg.pins[ch];
+  if (oldPin == np) {
+    sendJsonOk();
+    return;
+  }
+  digitalWrite(oldPin, LOW);
+  pinMode(oldPin, INPUT);
+  g_cfg.pins[ch] = np;
+  relayApplyPin((uint8_t)ch);
+  markConfigDirty();
+  mqttPublishState((uint8_t)ch);
+  sendJsonOk();
+}
+
+static void handleApiRelayPinDefault() {
+  for (uint8_t i = 0; i < RELAY_COUNT; i++) {
+    uint8_t oldPin = g_cfg.pins[i];
+    if (oldPin != kDefaultPins[i]) {
+      digitalWrite(oldPin, LOW);
+      pinMode(oldPin, INPUT);
+      g_cfg.pins[i] = kDefaultPins[i];
+    }
+    relayApplyPin(i);
+  }
+  markConfigDirty();
+  for (uint8_t i = 0; i < RELAY_COUNT; i++) mqttPublishState(i);
+  sendJsonOk();
+}
+
+static void handleApiWifiScanStart() {
+  int16_t r = WiFi.scanComplete();
+  if (r == WIFI_SCAN_RUNNING) {
+    g_scanState = 1;
+    sendJsonOk();
+    return;
+  }
+  WiFi.scanDelete();
+  g_scanJson[0] = 0;
+  g_scanState = 1;
+  WiFi.scanNetworks(true, false, false, 120, 0);
+  sendJsonOk();
+}
+
+static void handleApiWifiScanResult() {
+  int16_t n = WiFi.scanComplete();
+  if (n == WIFI_SCAN_RUNNING) {
+    g_scanState = 1;
+    g_server.send(200, "application/json", "{\"state\":-1,\"nets\":[]}");
+    return;
+  }
+  if (n == WIFI_SCAN_FAILED || n < 0) {
+    g_scanState = 0;
+    g_server.send(200, "application/json", "{\"state\":-2,\"nets\":[]}");
+    return;
+  }
+
+  g_jsonLen = 0;
+  jsonReset();
+  jsonAdd("{\"state\":%d,\"nets\":[", (int)n);
+  for (int16_t i = 0; i < n; i++) {
+    char ssidEsc[100];
+    jsonEscape(WiFi.SSID((uint8_t)i).c_str(), ssidEsc, sizeof(ssidEsc));
+    jsonAdd("%s{\"s\":\"%s\",\"r\":%d,\"e\":%d}",
+            (i == 0) ? "" : ",",
+            ssidEsc,
+            (int)WiFi.RSSI((uint8_t)i),
+            (int)WiFi.encryptionType((uint8_t)i));
+  }
+  jsonAdd("]}");
+  copyStr(g_scanJson, g_json, sizeof(g_scanJson));
+  WiFi.scanDelete();
+  g_scanState = 2;
+  g_server.send(200, "application/json", g_json);
+}
+
+static void handleApiWifiSta() {
+  char ssid[33];
+  char pass[65];
+  char host[32];
+  copyStr(ssid, g_server.arg("ssid").c_str(), sizeof(ssid));
+  copyStr(pass, g_server.arg("pass").c_str(), sizeof(pass));
+  copyStr(host, g_server.arg("hostname").c_str(), sizeof(host));
+  int enabled = g_server.arg("enabled").toInt();
+
+  if (host[0] == 0) {
+    sendJsonError("hostname required");
+    return;
+  }
+  for (size_t i = 0; host[i] != 0; i++) {
+    char c = host[i];
+    bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+              (c >= '0' && c <= '9') || c == '-';
+    if (!ok) {
+      sendJsonError("hostname allows letters digits and hyphen only");
+      return;
+    }
+  }
+  if (enabled != 0 && ssid[0] == 0) {
+    sendJsonError("ssid required when station is enabled");
+    return;
+  }
+
+  g_cfg.staEnabled = (enabled != 0) ? 1 : 0;
+  copyStr(g_cfg.staSsid, ssid, sizeof(g_cfg.staSsid));
+  copyStr(g_cfg.staPass, pass, sizeof(g_cfg.staPass));
+  copyStr(g_cfg.hostname, host, sizeof(g_cfg.hostname));
+  markConfigDirty();
+  saveConfigNow();
+  g_netReconfig = true;
+  g_netReconfigAt = millis64() + 600;
+  sendJsonOk();
+}
+
+static void handleApiWifiAp() {
+  char ssid[33];
+  char pass[65];
+  copyStr(ssid, g_server.arg("ssid").c_str(), sizeof(ssid));
+  copyStr(pass, g_server.arg("pass").c_str(), sizeof(pass));
+  int enabled = g_server.arg("enabled").toInt();
+  int channel = g_server.arg("channel").toInt();
+  int hidden = g_server.arg("hidden").toInt();
+
+  if (ssid[0] == 0) {
+    sendJsonError("ap ssid required");
+    return;
+  }
+  if (pass[0] != 0 && strlen(pass) < 8) {
+    sendJsonError("ap password must be empty or at least 8 characters");
+    return;
+  }
+  if (channel < 1 || channel > 13) channel = 6;
+
+  g_cfg.apEnabled = (enabled != 0) ? 1 : 0;
+  copyStr(g_cfg.apSsid, ssid, sizeof(g_cfg.apSsid));
+  copyStr(g_cfg.apPass, pass, sizeof(g_cfg.apPass));
+  g_cfg.apChannel = (uint8_t)channel;
+  g_cfg.apHidden = (hidden != 0) ? 1 : 0;
+  markConfigDirty();
+  saveConfigNow();
+  g_netReconfig = true;
+  g_netReconfigAt = millis64() + 600;
+  sendJsonOk();
+}
+
+static void handleApiMqtt() {
+  char host[64];
+  char user[33];
+  char pass[65];
+  char client[40];
+  char base[40];
+  copyStr(host, g_server.arg("host").c_str(), sizeof(host));
+  copyStr(user, g_server.arg("user").c_str(), sizeof(user));
+  copyStr(pass, g_server.arg("pass").c_str(), sizeof(pass));
+  copyStr(client, g_server.arg("client").c_str(), sizeof(client));
+  copyStr(base, g_server.arg("base").c_str(), sizeof(base));
+
+  int enabled = g_server.arg("enabled").toInt();
+  int port = g_server.arg("port").toInt();
+  int keepalive = g_server.arg("keepalive").toInt();
+  int retain = g_server.arg("retain").toInt();
+
+  if (enabled != 0 && host[0] == 0) {
+    sendJsonError("broker host required when mqtt is enabled");
+    return;
+  }
+  if (port < 1 || port > 65535) {
+    sendJsonError("invalid broker port");
+    return;
+  }
+  if (keepalive < 10 || keepalive > 3600) {
+    sendJsonError("keep alive must be 10 to 3600 seconds");
+    return;
+  }
+  if (base[0] == 0) {
+    sendJsonError("base topic required");
+    return;
+  }
+  if (client[0] == 0) {
+    sendJsonError("client id required");
+    return;
+  }
+
+  g_cfg.mqttEnabled = (enabled != 0) ? 1 : 0;
+  copyStr(g_cfg.mqttHost, host, sizeof(g_cfg.mqttHost));
+  g_cfg.mqttPort = (uint16_t)port;
+  copyStr(g_cfg.mqttUser, user, sizeof(g_cfg.mqttUser));
+  copyStr(g_cfg.mqttPass, pass, sizeof(g_cfg.mqttPass));
+  copyStr(g_cfg.mqttClientId, client, sizeof(g_cfg.mqttClientId));
+  copyStr(g_cfg.mqttBase, base, sizeof(g_cfg.mqttBase));
+  size_t bl = strlen(g_cfg.mqttBase);
+  while (bl > 0 && g_cfg.mqttBase[bl - 1] == '/') {
+    g_cfg.mqttBase[bl - 1] = 0;
+    bl--;
+  }
+  if (bl == 0) copyStr(g_cfg.mqttBase, "esp32relay", sizeof(g_cfg.mqttBase));
+  g_cfg.mqttKeepAlive = (uint16_t)keepalive;
+  g_cfg.mqttRetain = (retain != 0) ? 1 : 0;
+  markConfigDirty();
+  saveConfigNow();
+
+  mqttReset();
+  g_mqttState = MQTT_ST_DISABLED;
+  g_mqttBackoff = 2000;
+  sendJsonOk();
+}
+
+static void handleApiPersist() {
+  int restore = g_server.arg("restore").toInt();
+  g_cfg.restoreState = (restore != 0) ? 1 : 0;
+  markConfigDirty();
+  saveConfigNow();
+  sendJsonOk();
+}
+
+static void handleApiReboot() {
+  sendJsonOk();
+  g_rebootPending = true;
+  g_rebootAt = millis64() + 1200ULL;
+}
+
+static void handleApiFactory() {
+  sendJsonOk();
+  g_rebootPending = true;
+  g_factoryPending = true;
+  g_rebootAt = millis64() + 1200ULL;
+}
+
 // ======================================================
-// Section: Web Server Wiring
+// SECTION: Web Server Route Registration
 // ======================================================
-static void setupWebServer() {
-  g_server.on("/",                  HTTP_GET,  handleRoot);
-  g_server.on("/api/status",        HTTP_GET,  handleStatus);
-  g_server.on("/api/config",        HTTP_GET,  handleGetConfig);
-  g_server.on("/api/config",        HTTP_POST, handlePostConfig);
-  g_server.on("/api/relay/set",     HTTP_POST, handleRelaySet);
-  g_server.on("/api/relay/name",    HTTP_POST, handleRelayName);
-  g_server.on("/api/wifi/scan",     HTTP_POST, handleWifiScanStart);
-  g_server.on("/api/wifi/scan",     HTTP_GET,  handleWifiScanPoll);
-  g_server.on("/api/factory-reset", HTTP_POST, handleFactoryReset);
-  g_server.on("/api/reboot",        HTTP_POST, handleReboot);
+
+static void registerRoutes() {
+  g_server.on("/", HTTP_GET, handleRoot);
+  g_server.on("/index.html", HTTP_GET, handleRoot);
+
+  g_server.on("/api/status", HTTP_GET, handleApiStatus);
+  g_server.on("/api/config", HTTP_GET, handleApiConfig);
+
+  g_server.on("/api/relay/set", HTTP_POST, handleApiRelaySet);
+  g_server.on("/api/relay/all", HTTP_POST, handleApiRelayAll);
+  g_server.on("/api/relay/name", HTTP_POST, handleApiRelayName);
+  g_server.on("/api/relay/pin", HTTP_POST, handleApiRelayPin);
+  g_server.on("/api/relay/pin/default", HTTP_POST, handleApiRelayPinDefault);
+
+  g_server.on("/api/wifi/scan/start", HTTP_GET, handleApiWifiScanStart);
+  g_server.on("/api/wifi/scan/result", HTTP_GET, handleApiWifiScanResult);
+  g_server.on("/api/wifi/sta", HTTP_POST, handleApiWifiSta);
+  g_server.on("/api/wifi/ap", HTTP_POST, handleApiWifiAp);
+
+  g_server.on("/api/mqtt", HTTP_POST, handleApiMqtt);
+  g_server.on("/api/system/persist", HTTP_POST, handleApiPersist);
+  g_server.on("/api/system/reboot", HTTP_POST, handleApiReboot);
+  g_server.on("/api/system/factory", HTTP_POST, handleApiFactory);
+
+  g_server.on("/generate_204", HTTP_GET, handleCaptiveProbe);
+  g_server.on("/gen_204", HTTP_GET, handleCaptiveProbe);
+  g_server.on("/hotspot-detect.html", HTTP_GET, handleCaptiveProbe);
+  g_server.on("/library/test/success.html", HTTP_GET, handleCaptiveProbe);
+  g_server.on("/connecttest.txt", HTTP_GET, handleCaptiveProbe);
+  g_server.on("/ncsi.txt", HTTP_GET, handleCaptiveProbe);
+  g_server.on("/redirect", HTTP_GET, handleCaptiveProbe);
+  g_server.on("/success.txt", HTTP_GET, handleCaptiveProbe);
+  g_server.on("/canonical.html", HTTP_GET, handleCaptiveProbe);
+
   g_server.onNotFound(handleNotFound);
   g_server.begin();
 }
 
 // ======================================================
-// Section: Factory Reset
+// SECTION: Boot Button Factory Reset Watchdog
 // ======================================================
-static void factoryResetNow() {
-  if (g_mqttConnected || g_mqttConnecting) g_mqtt.disconnect(true);
-  stopAP();
-  WiFi.disconnect(true, true);
-  Preferences p;
-  if (p.begin(NVS_NAMESPACE, false)) { p.clear(); p.end(); }
-  nvs_flash_erase();
-  nvs_flash_init();
-  delay(150);
+
+static void buttonLoop(uint64_t now) {
+  bool pressed = (digitalRead(BOOT_BUTTON_PIN) == LOW);
+  if (pressed) {
+    if (!g_bootHeld) {
+      g_bootHeld = true;
+      g_bootPressAt = now;
+      g_bootTriggered = false;
+    } else if (!g_bootTriggered && (now - g_bootPressAt) >= BOOT_HOLD_MS) {
+      g_bootTriggered = true;
+      g_rebootPending = true;
+      g_factoryPending = true;
+      g_rebootAt = now;
+    }
+  } else {
+    g_bootHeld = false;
+    g_bootTriggered = false;
+  }
+}
+
+// ======================================================
+// SECTION: Deferred Configuration And State Persistence
+// ======================================================
+
+static void persistenceLoop(uint64_t now) {
+  if (g_cfgDirty && (now - g_cfgDirtyAt) >= 3000ULL && (now - g_cfgLastSave) >= 5000ULL) {
+    saveConfigNow();
+    return;
+  }
+  if (g_stateDirty && !g_cfgDirty && g_cfg.restoreState != 0) {
+    if ((now - g_stateDirtyAt) >= 3600000ULL && (now - g_cfgLastSave) >= 3600000ULL) {
+      for (uint8_t i = 0; i < RELAY_COUNT; i++) {
+        g_cfg.states[i] = g_relayOn[i] ? 1 : 0;
+      }
+      saveConfigNow();
+    }
+  }
+}
+
+// ======================================================
+// SECTION: Factory Reset Execution
+// ======================================================
+
+static void executeFactoryReset() {
+  mqttPublishAvailability("offline");
+  mqttReset();
+  if (g_prefs.begin(NVS_NAMESPACE, false)) {
+    g_prefs.clear();
+    g_prefs.end();
+  }
+  setDefaults();
+  g_cfgSeq = 0;
+  saveConfigNow();
   ESP.restart();
 }
 
-static void bootButtonTick() {
-  bool pressed = (digitalRead(BOOT_BUTTON_PIN) == LOW);
-  uint64_t t   = nowMs();
-  if (pressed && !g_bootHeld) {
-    g_bootHeld      = true;
-    g_bootHoldStart = t;
-  } else if (!pressed) {
-    g_bootHeld = false;
-  } else if (g_bootHeld) {
-    if ((t - g_bootHoldStart) >= FACTORY_RESET_HOLD_MS) {
-      factoryResetNow();
-    }
-  }
-}
+// ======================================================
+// SECTION: Setup Entry Point
+// ======================================================
 
-// ======================================================
-// Section: Setup
-// ======================================================
 void setup() {
-  g_bootTime = nowMs();
-  pinMode(BOOT_BUTTON_PIN, INPUT_PULLUP);
+  WiFi.persistent(false);
+  WiFi.setAutoReconnect(false);
+  WiFi.setSleep(false);
+
   loadConfig();
-  loadRelayNames();
-  initRelays();
-  startWiFi();
-  mqttConfigure();
-  setupWebServer();
+  g_cfgSeq = g_cfg.seq;
+
+  pinMode(BOOT_BUTTON_PIN, INPUT_PULLUP);
+
+  relayInitAll();
+
+  applyNetworkConfig();
+
+  registerRoutes();
+
+  g_mqttState = MQTT_ST_DISABLED;
+  g_cfgLastSave = millis64();
 }
 
 // ======================================================
-// Section: Loop
+// SECTION: Main Loop Entry Point
 // ======================================================
+
 void loop() {
-  bootButtonTick();
-  wifiTick();
-  updateAPState();
-  mqttTick();
-  if (g_dnsStarted) g_dns.processNextRequest();
-  g_server.handleClient();
-  if (g_configDirty) saveConfigNow(false);
-  if (g_namesDirty) {
-    uint64_t t = nowMs();
-    if (g_lastNamesWrite == 0 ||
-        (t - g_lastNamesWrite) >= NAMES_MIN_WRITE_GAP_MS) {
-      if (saveRelayNamesNow()) g_namesDirty = false;
+  uint64_t now = millis64();
+
+  if (g_rebootPending && now >= g_rebootAt) {
+    if (g_factoryPending) {
+      executeFactoryReset();
+    } else {
+      mqttPublishAvailability("offline");
+      mqttReset();
+      saveConfigNow();
+      ESP.restart();
     }
+    g_rebootPending = false;
   }
-  if (g_factoryResetArmed) {
-    g_factoryResetArmed = false;
-    g_server.stop();
-    delay(50);
-    factoryResetNow();
+
+  if (g_netReconfig && now >= g_netReconfigAt) {
+    g_netReconfig = false;
+    applyNetworkConfig();
   }
+
+  wifiLoop(now);
+  g_dns.processNextRequest();
+  g_server.handleClient();
+  mqttLoop(now);
+  buttonLoop(now);
+  persistenceLoop(now);
+
+  yield();
 }
