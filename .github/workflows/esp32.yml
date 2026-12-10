@@ -31,7 +31,7 @@ jobs:
         arduino-cli core update-index
         arduino-cli core install esp32:esp32
 
-        arduino-cli lib install "ArduinoJson"
+        arduino-cli lib install "ArduinoJson@6.21.5"
         arduino-cli lib install "AsyncMqttClient"
         arduino-cli lib install "Async TCP"
         
