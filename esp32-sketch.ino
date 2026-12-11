@@ -73,7 +73,8 @@ struct ConfigData {
   uint8_t  pins[RELAY_COUNT];
   char     names[RELAY_COUNT][RELAY_NAME_LEN];
   uint8_t  states[RELAY_COUNT];
-  uint8_t  reserved[8];
+  uint8_t  activeLow;
+  uint8_t  reserved[7];
 };
 #pragma pack(pop)
 
@@ -248,6 +249,8 @@ static void setDefaults() {
     snprintf(g_cfg.names[i], RELAY_NAME_LEN, "Relay %u", (unsigned)(i + 1));
     g_cfg.states[i] = 0;
   }
+
+  g_cfg.activeLow = 1;
 }
 
 static bool pinAllowed(uint8_t pin) {
@@ -257,7 +260,12 @@ static bool pinAllowed(uint8_t pin) {
   return false;
 }
 
+static inline uint8_t relayLevelOn()  { return (g_cfg.activeLow != 0) ? LOW  : HIGH; }
+static inline uint8_t relayLevelOff() { return (g_cfg.activeLow != 0) ? HIGH : LOW;  }
+
 static void sanitizeConfig() {
+  if (g_cfg.activeLow > 1) g_cfg.activeLow = 0;
+
   g_cfg.magic = CFG_MAGIC;
   g_cfg.version = CFG_VERSION;
   g_cfg.length = (uint16_t)sizeof(ConfigData);
@@ -409,7 +417,7 @@ static void markStateDirty() {
 static void relayApplyPin(uint8_t ch) {
   uint8_t pin = g_cfg.pins[ch];
   pinMode(pin, OUTPUT);
-  digitalWrite(pin, g_relayOn[ch] ? HIGH : LOW);
+  digitalWrite(pin, g_relayOn[ch] ? relayLevelOn() : relayLevelOff());
 }
 
 static void relayInitAll() {
@@ -431,7 +439,7 @@ static void relaySet(uint8_t ch, bool on) {
     return;
   }
   g_relayOn[ch] = on;
-  digitalWrite(g_cfg.pins[ch], on ? HIGH : LOW);
+  digitalWrite(g_cfg.pins[ch], on ? relayLevelOn() : relayLevelOff());
   g_relayChanges[ch]++;
   g_relayLastMs[ch] = millis64();
   g_eventCounter++;
@@ -1173,6 +1181,20 @@ static const char HTML_BODY[] PROGMEM = R"RAWH2(<div id="app">
 <div class="actions" style="margin-top:16px">
 <button class="btn warn" id="resetPins">Restore Default GPIO Map</button>
 </div>
+<h3 class="sec">Relay Output Polarity</h3>
+<div class="form">
+<div class="row">
+<label>Global Active Level</label>
+<select class="inp" id="activeLevel">
+<option value="0">Active High (ON = pin HIGH)</option>
+<option value="1">Active Low (ON = pin LOW)</option>
+</select>
+<div class="hint">Applies to all 16 channels. Switching polarity turns all relays OFF first, then re-applies. Use for opto-isolated or transistor relay boards that energize on LOW.</div>
+</div>
+<div class="actions">
+<button class="btn primary" id="activeSave">Apply Polarity</button>
+</div>
+</div>
 </section>
 
 <section class="view" id="view-wifi">
@@ -1419,6 +1441,7 @@ $('#mqBase').value=CFG.mqtt.base;
 $('#mqKeep').value=String(CFG.mqtt.keepalive);
 $('#mqRetain').value=String(CFG.mqtt.retain);
 $('#restoreState').value=String(CFG.restore);
+$('#activeLevel').value=String(CFG.activeLow||0);
 $('#sideNote').textContent='v'+CFG.fw;
 }
 
@@ -1509,6 +1532,12 @@ if(!confirm('Restore the default GPIO map for all channels?'))return;
 api('/api/relay/pin/default',{}).then(function(r){
 if(r.ok){toast('Default GPIO map restored','ok');loadConfig();}else{toast(r.error||'Failed','err');}
 });
+});
+
+$('#activeSave').addEventListener('click',function(){
+if(!confirm('All relays will be turned OFF, then the new polarity applied. Continue?'))return;
+api('/api/relay/level',{activelow:$('#activeLevel').value})
+.then(function(r){if(r.ok){toast('Polarity applied','ok');loadConfig();updateStatus();}else{toast(r.error||'Failed','err');}});
 });
 
 $('#scanBtn').addEventListener('click',function(){
@@ -1698,6 +1727,7 @@ static void handleApiConfig() {
 
   jsonAdd("{\"ok\":1,\"fw\":\"%s\",\"seq\":%u,\"hostname\":\"%s\",\"restore\":%u,",
           FW_VERSION, (unsigned)g_cfg.seq, hostEsc, (unsigned)g_cfg.restoreState);
+  jsonAdd("\"activeLow\":%u,", (unsigned)g_cfg.activeLow);
   jsonAdd("\"sta\":{\"enabled\":%u,\"ssid\":\"%s\",\"pass\":\"%s\"},",
           (unsigned)g_cfg.staEnabled, ssidEsc, passEsc);
   jsonAdd("\"ap\":{\"enabled\":%u,\"ssid\":\"%s\",\"pass\":\"%s\",\"channel\":%u,\"hidden\":%u,\"ip\":\"%s\"},",
@@ -1790,7 +1820,7 @@ static void handleApiRelayPin() {
     sendJsonOk();
     return;
   }
-  digitalWrite(oldPin, LOW);
+  digitalWrite(oldPin, relayLevelOff());
   pinMode(oldPin, INPUT);
   g_cfg.pins[ch] = np;
   relayApplyPin((uint8_t)ch);
@@ -1803,7 +1833,7 @@ static void handleApiRelayPinDefault() {
   for (uint8_t i = 0; i < RELAY_COUNT; i++) {
     uint8_t oldPin = g_cfg.pins[i];
     if (oldPin != kDefaultPins[i]) {
-      digitalWrite(oldPin, LOW);
+      digitalWrite(oldPin, relayLevelOff());
       pinMode(oldPin, INPUT);
       g_cfg.pins[i] = kDefaultPins[i];
     }
@@ -1811,6 +1841,31 @@ static void handleApiRelayPinDefault() {
   }
   markConfigDirty();
   for (uint8_t i = 0; i < RELAY_COUNT; i++) mqttPublishState(i);
+  sendJsonOk();
+}
+
+static void handleApiRelayLevel() {
+  uint8_t newVal = (g_server.arg("activelow").toInt() != 0) ? 1 : 0;
+  if (g_cfg.activeLow == newVal) { sendJsonOk(); return; }
+
+  for (uint8_t i = 0; i < RELAY_COUNT; i++) {
+    g_relayOn[i] = false;
+    g_cfg.states[i] = 0;
+    digitalWrite(g_cfg.pins[i], relayLevelOff());
+    g_relayChanges[i]++;
+    g_relayLastMs[i] = millis64();
+  }
+  g_eventCounter += RELAY_COUNT;
+
+  g_cfg.activeLow = newVal;
+
+  for (uint8_t i = 0; i < RELAY_COUNT; i++) {
+    relayApplyPin(i);
+    mqttPublishState(i);
+  }
+
+  markConfigDirty();
+  saveConfigNow();
   sendJsonOk();
 }
 
@@ -2028,6 +2083,7 @@ static void registerRoutes() {
   g_server.on("/api/relay/name", HTTP_POST, handleApiRelayName);
   g_server.on("/api/relay/pin", HTTP_POST, handleApiRelayPin);
   g_server.on("/api/relay/pin/default", HTTP_POST, handleApiRelayPinDefault);
+  g_server.on("/api/relay/level", HTTP_POST, handleApiRelayLevel);
 
   g_server.on("/api/wifi/scan/start", HTTP_GET, handleApiWifiScanStart);
   g_server.on("/api/wifi/scan/result", HTTP_GET, handleApiWifiScanResult);
