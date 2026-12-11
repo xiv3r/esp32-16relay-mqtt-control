@@ -309,6 +309,9 @@ static void sanitizeConfig() {
     snprintf(g_cfg.mqttClientId, sizeof(g_cfg.mqttClientId),
              "esp32relay-%02X%02X%02X", mac[3], mac[4], mac[5]);
   }
+  if (g_cfg.mqttUser[0] == 0 && g_cfg.mqttPass[0] != 0) {
+    g_cfg.mqttPass[0] = 0;
+  }
 
   bool used[kAllowedPinCount];
   memset(used, 0, sizeof(used));
@@ -484,6 +487,7 @@ static uint16_t g_mqttPacketId = 1;
 static uint8_t  g_rxType = 0;
 static uint32_t g_rxRemaining = 0;
 static uint32_t g_rxMultiplier = 1;
+static uint8_t  g_rxLenBytes = 0;
 static uint32_t g_rxIndex = 0;
 static uint8_t  g_rxState = MQTT_RX_TYPE;
 static uint8_t  g_rxBuf[600];
@@ -517,6 +521,7 @@ static void mqttReset() {
   g_rxIndex = 0;
   g_rxRemaining = 0;
   g_rxMultiplier = 1;
+  g_rxLenBytes = 0;
 }
 
 static void mqttScheduleRetry(uint64_t now) {
@@ -537,8 +542,10 @@ static bool mqttSendConnect() {
   snprintf(willTopic, sizeof(willTopic), "%s/availability", g_cfg.mqttBase);
 
   uint8_t flags = 0x02 | 0x04 | 0x20;
-  if (g_cfg.mqttUser[0]) flags |= 0x80;
-  if (g_cfg.mqttPass[0]) flags |= 0x40;
+  if (g_cfg.mqttUser[0]) {
+    flags |= 0x80;
+    if (g_cfg.mqttPass[0]) flags |= 0x40;
+  }
   b[p++] = flags;
 
   uint16_t ka = g_cfg.mqttKeepAlive;
@@ -678,6 +685,7 @@ static void mqttHandleRelayTopic(const char* topic, const char* payload) {
     chbuf[n++] = *rest++;
   }
   chbuf[n] = 0;
+  if (n == 0) return;
   if (strcmp(rest, "/set") != 0) return;
 
   uint8_t ch = 0xFF;
@@ -749,8 +757,19 @@ static void mqttHandlePacket(uint64_t now) {
     }
   } else if (type == 0x90) {
     if (g_mqttState == MQTT_ST_SUBACK) {
-      g_mqttState = MQTT_ST_READY;
-      mqttOnReady();
+      bool ok = (g_rxIndex >= 4);
+      if (ok) {
+        for (uint32_t i = 2; i < g_rxIndex; i++) {
+          if (g_rxBuf[i] == 0x80) { ok = false; break; }
+        }
+      }
+      if (!ok) {
+        mqttReset();
+        mqttScheduleRetry(now);
+      } else {
+        g_mqttState = MQTT_ST_READY;
+        mqttOnReady();
+      }
     }
   } else if (type == 0x30) {
     mqttHandlePublish();
@@ -770,9 +789,16 @@ static void mqttPumpRx(uint64_t now) {
       g_rxType = b;
       g_rxRemaining = 0;
       g_rxMultiplier = 1;
+      g_rxLenBytes = 0;
       g_rxIndex = 0;
       g_rxState = MQTT_RX_LEN;
     } else if (g_rxState == MQTT_RX_LEN) {
+      if (g_rxLenBytes >= 4) {
+        mqttReset();
+        mqttScheduleRetry(now);
+        break;
+      }
+      g_rxLenBytes++;
       g_rxRemaining += (uint32_t)(b & 0x7F) * g_rxMultiplier;
       if (g_rxMultiplier < 2097152UL) g_rxMultiplier *= 128UL;
       if ((b & 0x80) == 0) {
@@ -804,8 +830,11 @@ static void mqttPumpRx(uint64_t now) {
 }
 
 static bool parseIpLiteral(const char* s, IPAddress* out) {
-  int a = 0, b = 0, c = 0, d = 0;
-  if (sscanf(s, "%d.%d.%d.%d", &a, &b, &c, &d) != 4) return false;
+  int a = 0, b = 0, c = 0, d = 0, n = -1;
+  if (sscanf(s, "%d.%d.%d.%d%n", &a, &b, &c, &d, &n) != 4) return false;
+  if (n < 0) return false;
+  while (s[n] == ' ' || s[n] == '\t' || s[n] == '\r' || s[n] == '\n') n++;
+  if (s[n] != 0) return false;
   if (a < 0 || a > 255 || b < 0 || b > 255 || c < 0 || c > 255 || d < 0 || d > 255) return false;
   *out = IPAddress((uint8_t)a, (uint8_t)b, (uint8_t)c, (uint8_t)d);
   return true;
@@ -2019,6 +2048,10 @@ static void handleApiMqtt() {
   }
   if (client[0] == 0) {
     sendJsonError("client id required");
+    return;
+  }
+  if (pass[0] != 0 && user[0] == 0) {
+    sendJsonError("password requires username");
     return;
   }
 
