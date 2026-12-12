@@ -2002,6 +2002,8 @@ static void registerRoutes() {
   g_server.on("/canonical.html", HTTP_GET, handleCaptiveProbe);
 
   g_server.onNotFound(handleNotFound);
+  static const char* headerKeys[] = {"X-Auth-Token", "Cookie", "X-Requested-With"};
+  g_server.collectHeaders(headerKeys, sizeof(headerKeys) / sizeof(headerKeys[0]));
   g_server.begin();
 }
 
