@@ -1062,7 +1062,6 @@ static void applyNetworkConfig() {
     const char* apPass = (strlen(g_cfg.apPass) >= 8) ? g_cfg.apPass : NULL;
     bool apOk = WiFi.softAP(g_cfg.apSsid, apPass, g_cfg.apChannel, g_cfg.apHidden != 0, 4);
     if (!apOk) {
-      Serial.printf("[AP] softAP failed ssid=%s ch=%u\n", g_cfg.apSsid, (unsigned)g_cfg.apChannel);
     }
     g_dns.stop();
     g_dns.start(53, "*", WiFi.softAPIP());
